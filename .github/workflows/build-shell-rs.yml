@@ -214,15 +214,21 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if [ -f crates/shellrs-assistant/Cargo.toml ]; then
+            cargo test --locked -p shellrs-assistant --lib reqwest_transport_rejects_remote_plaintext_http
+          fi
           cargo test --locked -p shellrs-ssh --lib download_refuses_filepart_symlink_overwrite
           cargo test --locked -p shellrs-sync --lib a_bucket_is_reached_by_its_host_or_its_path
           cargo test --locked -p shellrs-sync --lib an_address_is_a_folder_and_paths_stay_in_it
-          cargo test --locked --lib the_region_comes_from_the_app_key
-          cargo test --locked --lib each_channel_has_a_manifest_of_its_own
-          cargo test --locked --lib http_feed_is_disabled_and_never_contacts_a_server
-          cargo test --locked --lib automatic_updates_are_on_unless_the_file_says_otherwise
-          cargo test --locked --lib usage_statistics_are_sent_unless_the_file_says_otherwise
-          cargo test --locked --lib terminal_output_is_kept_unless_turned_off
+          cargo test --locked -p shellrs --lib the_region_comes_from_the_app_key
+          cargo test --locked -p shellrs --lib each_channel_has_a_manifest_of_its_own
+          cargo test --locked -p shellrs --lib http_feed_is_disabled_and_never_contacts_a_server
+          if [ -f src/promotion/source.rs ]; then
+            cargo test --locked -p shellrs --lib promotions_are_disabled_in_hardened_builds
+          fi
+          cargo test --locked -p shellrs --lib automatic_updates_are_on_unless_the_file_says_otherwise
+          cargo test --locked -p shellrs --lib usage_statistics_are_sent_unless_the_file_says_otherwise
+          cargo test --locked -p shellrs --lib terminal_output_is_kept_unless_turned_off
 
       - name: Build hardened shellrs binary (no telemetry/updater channel)
         working-directory: ./app-src
@@ -680,7 +686,7 @@ jobs:
             Automated hardened build of [since2006/shell-rs ${{ needs.check-version.outputs.upstream_tag }}](https://github.com/since2006/shell-rs/releases/tag/${{ needs.check-version.outputs.upstream_tag }}).
 
             Upstream commit: `${{ needs.check-version.outputs.upstream_sha }}`
-            Hardening applied from [`patches/shell-rs/`](https://github.com/${{ github.repository }}/tree/${{ github.sha }}/patches/shell-rs) (telemetry & online updater removed, SFTP symlink/filepart hardening, HTTPS-only WebDAV/S3 sync, external CLI disabled, `keep_output` defaulted off).
+            Hardening applied from [`patches/shell-rs/`](https://github.com/${{ github.repository }}/tree/${{ github.sha }}/patches/shell-rs) (telemetry, start-page promotions & online updater removed, SFTP symlink/filepart hardening, HTTPS-only WebDAV/S3 sync & remote AI endpoints, AI command approval defaulted to `Ask`, external CLI disabled, `keep_output` defaulted off).
             SHA-256 checksums are included in `SHA256SUMS`; GitHub build provenance is attached to the artifacts.
           files: artifacts/**/*
         env:

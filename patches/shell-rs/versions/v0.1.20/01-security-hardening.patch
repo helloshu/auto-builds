@@ -1,3 +1,107 @@
+diff --git a/crates/shellrs-assistant/src/http.rs b/crates/shellrs-assistant/src/http.rs
+index 1546364..d3c538a 100644
+--- a/crates/shellrs-assistant/src/http.rs
++++ b/crates/shellrs-assistant/src/http.rs
+@@ -104,11 +104,37 @@ fn transport_error(error: reqwest::Error) -> TransportError {
+     }
+ }
+ 
++fn is_allowed_assistant_url(raw: &str) -> bool {
++    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
++        return false;
++    };
++    match url.scheme() {
++        "https" => url.host_str().is_some(),
++        "http" => url
++            .host_str()
++            .map(|host| host.trim_matches(['[', ']']))
++            .is_some_and(|host| {
++                host.eq_ignore_ascii_case("localhost")
++                    || host
++                        .parse::<std::net::IpAddr>()
++                        .is_ok_and(|ip| ip.is_loopback())
++            }),
++        _ => false,
++    }
++}
++
+ impl Transport for ReqwestTransport {
+     fn post(
+         &self,
+         request: HttpRequest,
+     ) -> BoxFuture<'static, Result<HttpResponse, TransportError>> {
++        if !is_allowed_assistant_url(&request.url) {
++            return Box::pin(async {
++                Err(TransportError::Network(
++                    "refusing non-HTTPS assistant endpoint outside loopback".to_owned(),
++                ))
++            });
++        }
+         let builder = self.client.post(&request.url).body(request.body);
+         send(builder, &request.headers)
+     }
+@@ -117,6 +143,13 @@ impl Transport for ReqwestTransport {
+         &self,
+         request: HttpRequest,
+     ) -> BoxFuture<'static, Result<HttpResponse, TransportError>> {
++        if !is_allowed_assistant_url(&request.url) {
++            return Box::pin(async {
++                Err(TransportError::Network(
++                    "refusing non-HTTPS assistant endpoint outside loopback".to_owned(),
++                ))
++            });
++        }
+         send(self.client.get(&request.url), &request.headers)
+     }
+ }
+@@ -164,3 +197,47 @@ fn send(
+         })
+     })
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[tokio::test]
++    async fn reqwest_transport_rejects_remote_plaintext_http() {
++        for allowed in [
++            "https://api.openai.com/v1/chat/completions",
++            "http://localhost:11434/v1/chat/completions",
++            "http://127.0.0.1:11434/v1/chat/completions",
++            "http://[::1]:11434/v1/chat/completions",
++        ] {
++            assert!(is_allowed_assistant_url(allowed), "{allowed}");
++        }
++        let transport = ReqwestTransport::new("ShellRS/test").unwrap();
++        for rejected in [
++            "http://api.openai.com/v1/chat/completions",
++            "http://192.168.1.20:8000/v1/chat/completions",
++            "http://studio.local:1234/v1/chat/completions",
++            "ftp://api.openai.com/v1/models",
++        ] {
++            assert!(!is_allowed_assistant_url(rejected), "{rejected}");
++            let post_err = transport
++                .post(HttpRequest {
++                    url: rejected.to_owned(),
++                    headers: vec![("authorization".to_owned(), "Bearer secret".to_owned())],
++                    body: b"{}".to_vec(),
++                })
++                .await
++                .err();
++            assert!(matches!(post_err, Some(TransportError::Network(_))));
++            let get_err = transport
++                .get(HttpRequest {
++                    url: rejected.to_owned(),
++                    headers: Vec::new(),
++                    body: Vec::new(),
++                })
++                .await
++                .err();
++            assert!(matches!(get_err, Some(TransportError::Network(_))));
++        }
++    }
++}
 diff --git a/crates/shellrs-ssh/src/sftp/download.rs b/crates/shellrs-ssh/src/sftp/download.rs
 index a8b3f2c..2ddbc87 100644
 --- a/crates/shellrs-ssh/src/sftp/download.rs
@@ -162,7 +266,7 @@ index a8b3f2c..2ddbc87 100644
 -    bail!(DownloadError::LinksUnsupported)
 -}
 diff --git a/crates/shellrs-ssh/src/sftp/tests.rs b/crates/shellrs-ssh/src/sftp/tests.rs
-index ef48eba..3ec44c1 100644
+index 0b950bb..44a3164 100644
 --- a/crates/shellrs-ssh/src/sftp/tests.rs
 +++ b/crates/shellrs-ssh/src/sftp/tests.rs
 @@ -1465,10 +1465,9 @@ fn download_copies_trees_links_and_empty_directories_in_order() {
@@ -179,24 +283,10 @@ index ef48eba..3ec44c1 100644
              );
              assert!(!partial_path(&root.join("large.bin")).exists());
              assert_eq!(batch.meter.progress.failed(), 0);
-@@ -1800,10 +1799,8 @@ fn openssh_protocol_downloads_lists_owners_and_changes_files_without_following_l
-         .unwrap();
-         assert_eq!(std::fs::read(out.join("树/文件.bin")).unwrap(), data);
-         assert!(out.join("树/空目录").is_dir());
--        assert_eq!(
--            std::fs::read_link(out.join("树/链接")).unwrap(),
--            Path::new("文件.bin")
--        );
-+        assert!(std::fs::symlink_metadata(out.join("树/链接")).is_err());
-+        assert!(std::fs::symlink_metadata(out.join("树/外部")).is_err());
- 
-         // Operations on the real server.
-         let path =
-@@ -2393,3 +2390,32 @@ fn a_sync_with_delete_removes_what_is_not_here_and_nothing_it_cannot_see() {
-         assert_eq!(progress.total(), total + 1);
+@@ -1489,6 +1488,35 @@ fn download_copies_trees_links_and_empty_directories_in_order() {
      });
  }
-+
+ 
 +#[cfg(unix)]
 +#[test]
 +fn download_refuses_filepart_symlink_overwrite() {
@@ -214,8 +304,8 @@ index ef48eba..3ec44c1 100644
 +
 +        let answers = Answers::new(vec![TransferChoice::Skip]);
 +        let journal = DownloadJournal::new(tmp.path().join("journal"));
-+        let mut batch = download_batch(&["/srv/small.txt"], &out, journal, &remote, &answers.control)
-+            .await;
++        let mut batch =
++            download_batch(&["/srv/small.txt"], &out, journal, &remote, &answers.control).await;
 +        run_download(&mut batch, &remote, &answers.control)
 +            .await
 +            .unwrap();
@@ -225,6 +315,23 @@ index ef48eba..3ec44c1 100644
 +        assert!(!out.join("small.txt").exists());
 +    });
 +}
++
+ #[test]
+ fn download_resumes_from_the_partial_file_after_a_lost_connection() {
+     runtime().block_on(async {
+@@ -1800,10 +1828,8 @@ fn openssh_protocol_downloads_lists_owners_and_changes_files_without_following_l
+         .unwrap();
+         assert_eq!(std::fs::read(out.join("树/文件.bin")).unwrap(), data);
+         assert!(out.join("树/空目录").is_dir());
+-        assert_eq!(
+-            std::fs::read_link(out.join("树/链接")).unwrap(),
+-            Path::new("文件.bin")
+-        );
++        assert!(std::fs::symlink_metadata(out.join("树/链接")).is_err());
++        assert!(std::fs::symlink_metadata(out.join("树/外部")).is_err());
+ 
+         // Operations on the real server.
+         let path =
 diff --git a/crates/shellrs-sync/src/store/s3.rs b/crates/shellrs-sync/src/store/s3.rs
 index a743ccb..5fac12f 100644
 --- a/crates/shellrs-sync/src/store/s3.rs
@@ -393,10 +500,10 @@ index dcf1c38..a4020d0 100644
 -pub const APP_KEY: &str = "A-US-1582708162";
 +pub const APP_KEY: &str = "";
 diff --git a/src/analytics/model.rs b/src/analytics/model.rs
-index 0a84336..7c59a7e 100644
+index 1261bc8..d836945 100644
 --- a/src/analytics/model.rs
 +++ b/src/analytics/model.rs
-@@ -383,19 +383,8 @@ fn clip(text: &str, chars: usize) -> String {
+@@ -400,19 +400,8 @@ fn clip(text: &str, chars: usize) -> String {
  /// Where an app key's events go: the key names Aptabase's region
  /// (`A-US-…`). `None` for a key ShellRS cannot send with, a self-hosted or
  /// malformed one.
@@ -418,7 +525,7 @@ index 0a84336..7c59a7e 100644
  }
  
  /// How a request went.
-@@ -786,25 +775,19 @@ mod tests {
+@@ -803,25 +792,19 @@ mod tests {
  
      #[test]
      fn the_region_comes_from_the_app_key() {
@@ -523,6 +630,22 @@ index 17213d9..41b359d 100644
  }
  
  /// Load the hosts saved on disk. If the database cannot be opened the
+diff --git a/src/promotion/mod.rs b/src/promotion/mod.rs
+index 8e2daa4..fcc3f7b 100644
+--- a/src/promotion/mod.rs
++++ b/src/promotion/mod.rs
+@@ -17,9 +17,8 @@ pub use model::{
+ pub use promotions::{BannerView, LinkView, PromotionServices, PromotionView, Promotions};
+ pub use source::{Answer, FetchError, HttpSource, PromotionSource};
+ 
+-/// Where the promotions are. Never changes once released: old versions
+-/// keep reading it.
+-pub const PROMOTIONS_URL: &str = "https://shellrs.com/api/v1/promotions.json";
++/// Where the promotions are. Emptied in hardened builds.
++pub const PROMOTIONS_URL: &str = "";
+ 
+ /// A debug build reads the promotions from here instead, when it is set.
+ const URL_ENV: &str = "SHELLRS_PROMOTIONS_URL";
 diff --git a/src/promotion/promotions.rs b/src/promotion/promotions.rs
 index e3290e4..5654f00 100644
 --- a/src/promotion/promotions.rs
@@ -545,11 +668,98 @@ index e3290e4..5654f00 100644
      }
  }
  
+diff --git a/src/promotion/source.rs b/src/promotion/source.rs
+index c1064eb..1d04e1e 100644
+--- a/src/promotion/source.rs
++++ b/src/promotion/source.rs
+@@ -1,16 +1,8 @@
+ //! Where the promotions come from: shellrs.com over HTTPS, or in the UI
+ //! tests a fake.
+ 
+-use std::io::Read as _;
+-use std::time::Duration;
+-
+-use reqwest::StatusCode;
+-use reqwest::blocking::Client;
+ use url::Url;
+ 
+-use crate::update::build_info::VERSION;
+-use crate::update::platform::user_agent;
+-
+ /// What a request got.
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub enum Answer {
+@@ -34,35 +26,27 @@ pub trait PromotionSource: Send + Sync {
+     fn get(&self, url: &Url, limit: u64) -> Result<Answer, FetchError>;
+ }
+ 
+-/// The web, as the update check reaches it: only the User-Agent says
+-/// anything (version, system, processor), through the system's proxy.
++/// Disabled in hardened builds so start-page banners never contact shellrs.com.
+ pub struct HttpSource;
+ 
+ impl PromotionSource for HttpSource {
+-    fn get(&self, url: &Url, limit: u64) -> Result<Answer, FetchError> {
+-        let network = |error: reqwest::Error| FetchError::Network(error.to_string());
+-        // Per request, on the worker: the blocking client runs a runtime
+-        // of its own, which must not be made or dropped in an async context.
+-        let client = Client::builder()
+-            .user_agent(user_agent(VERSION))
+-            .connect_timeout(Duration::from_secs(10))
+-            .timeout(Duration::from_secs(20))
+-            .build()
+-            .map_err(network)?;
+-        let response = client.get(url.as_str()).send().map_err(network)?;
+-        match response.status() {
+-            StatusCode::NOT_FOUND => return Ok(Answer::NotFound),
+-            status if !status.is_success() => return Err(FetchError::Status(status.as_u16())),
+-            _ => {}
+-        }
+-        let mut body = Vec::new();
+-        response
+-            .take(limit + 1)
+-            .read_to_end(&mut body)
+-            .map_err(|error| FetchError::Network(error.to_string()))?;
+-        if body.len() as u64 > limit {
+-            return Err(FetchError::TooLarge);
+-        }
+-        Ok(Answer::Body(body))
++    fn get(&self, _url: &Url, _limit: u64) -> Result<Answer, FetchError> {
++        Err(FetchError::Network(
++            "promotions disabled in hardened build".to_owned(),
++        ))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::promotion::{PROMOTIONS_URL, PromotionServices};
++
++    #[test]
++    fn promotions_are_disabled_in_hardened_builds() {
++        assert!(PROMOTIONS_URL.is_empty());
++        assert!(PromotionServices::system().is_none());
++        let url = Url::parse("https://shellrs.com/api/v1/promotions.json").unwrap();
++        assert!(matches!(HttpSource.get(&url, 1024), Err(FetchError::Network(_))));
+     }
+ }
 diff --git a/src/settings/model.rs b/src/settings/model.rs
-index 7acdfb1..278ed50 100644
+index 2d9e6b5..47378a4 100644
 --- a/src/settings/model.rs
 +++ b/src/settings/model.rs
-@@ -477,7 +477,7 @@ impl Default for LocalTerminalSettings {
+@@ -115,9 +115,9 @@ pub struct AssistantSettings {
+ #[serde(rename_all = "snake_case")]
+ pub enum AssistantApproval {
+     /// 请求批准: every call is asked about.
++    #[default]
+     Ask,
+     /// 帮我批准: only those marked dangerous are asked about.
+-    #[default]
+     ApproveForMe,
+     /// 完全访问权限: nothing is asked about.
+     FullAccess,
+@@ -605,7 +605,7 @@ impl Default for LocalTerminalSettings {
      fn default() -> Self {
          Self {
              shell: None,
@@ -558,7 +768,7 @@ index 7acdfb1..278ed50 100644
          }
      }
  }
-@@ -534,7 +534,7 @@ pub struct UpdateSettings {
+@@ -662,7 +662,7 @@ pub struct UpdateSettings {
  impl Default for UpdateSettings {
      fn default() -> Self {
          Self {
@@ -567,7 +777,7 @@ index 7acdfb1..278ed50 100644
              channel: Channel::of_this_build().unwrap_or(Channel::Stable),
          }
      }
-@@ -550,7 +550,7 @@ pub struct AnalyticsSettings {
+@@ -678,7 +678,7 @@ pub struct AnalyticsSettings {
  
  impl Default for AnalyticsSettings {
      fn default() -> Self {
@@ -576,7 +786,7 @@ index 7acdfb1..278ed50 100644
      }
  }
  
-@@ -1015,13 +1015,13 @@ mod tests {
+@@ -1143,13 +1143,13 @@ mod tests {
      /// 保留终端内容 is on in a file from before it, as in a new one.
      #[test]
      fn terminal_output_is_kept_unless_turned_off() {
@@ -594,7 +804,7 @@ index 7acdfb1..278ed50 100644
      }
  
      /// 界面字号: gpui-kit's 16 (14 on Windows) until changed, whole pixels
-@@ -1271,23 +1271,23 @@ mod tests {
+@@ -1400,23 +1400,25 @@ mod tests {
      #[test]
      fn automatic_updates_are_on_unless_the_file_says_otherwise() {
          let settings: AppSettings = serde_json::from_str("{}").unwrap();
@@ -615,6 +825,8 @@ index 7acdfb1..278ed50 100644
          let settings: AppSettings = serde_json::from_str("{}").unwrap();
 -        assert!(settings.analytics.enabled);
 +        assert!(!settings.analytics.enabled);
++        assert!(!settings.assistant.enabled);
++        assert_eq!(settings.assistant.approval, AssistantApproval::Ask);
          let settings: AppSettings = serde_json::from_str(r#"{"analytics":{}}"#).unwrap();
 -        assert!(settings.analytics.enabled);
 -        let settings: AppSettings =
@@ -954,10 +1166,10 @@ index 2a0b4bc..e38035f 100644
      }
  }
 diff --git a/src/workspace/workspace_view.rs b/src/workspace/workspace_view.rs
-index 2e89310..e2437e6 100644
+index 8e61bb8..723d30a 100644
 --- a/src/workspace/workspace_view.rs
 +++ b/src/workspace/workspace_view.rs
-@@ -22,7 +22,7 @@ use gpui_kit::*;
+@@ -25,7 +25,7 @@ use gpui_kit::*;
  
  use super::editors::describe_files;
  use super::front::follow_focus;
@@ -966,7 +1178,7 @@ index 2e89310..e2437e6 100644
  use crate::app::ExplorerDispatch as _;
  use crate::app::{
      CenterTab, ClearTerminal, CloseActiveTab, CloseEditor, CloseExplorer, CloseLocalTerminal,
-@@ -61,7 +61,7 @@ use crate::host::{
+@@ -64,7 +64,7 @@ use crate::host::{
      open_quick_connect_dialog, open_temporary_connection_dialog,
  };
  use crate::i18n::t;
@@ -975,7 +1187,7 @@ index 2e89310..e2437e6 100644
  use crate::settings::{
      Appearance, DEFAULT_INTERFACE_FONT_SIZE, SettingsPanel, SettingsPanelEvent, SettingsStore,
      SettingsStoreEvent, WindowSettings,
-@@ -83,7 +83,7 @@ use crate::terminal::{
+@@ -86,7 +86,7 @@ use crate::terminal::{
      SharedSerialTerminalTransportProvider, SharedTelnetTerminalTransportProvider,
      SharedTerminalTransportFactory, TerminalCopy, TerminalPanel, TerminalPanelEvent, TerminalView,
  };
@@ -984,7 +1196,7 @@ index 2e89310..e2437e6 100644
  
  use super::{
      compose::COMPOSE_HEIGHT,
-@@ -342,21 +342,9 @@ impl Workspace {
+@@ -349,25 +349,13 @@ impl Workspace {
          this.compose.update(cx, |pane, _| {
              pane.keep_history(crate::app::compose_history_path())
          });
@@ -997,6 +1209,10 @@ index 2e89310..e2437e6 100644
              sync.set_services(crate::sync::system_services(), cx)
          });
 -        this.set_promotion_services(PromotionServices::system(), cx);
+         this.set_assistant_services(
+             crate::assistant::AssistantServices::system(&crate::app::data_dir()),
+             cx,
+         );
 -        if let Some(services) = AnalyticsServices::system() {
 -            let enabled = this.settings.read(cx).settings().analytics.enabled;
 -            this.set_analytics(Analytics::start(services, enabled), window, cx);
