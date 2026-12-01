@@ -38,6 +38,7 @@ An automated workflow hub designed to track upstream open-source releases, trigg
 - **Clean Source Archives**: Every Release includes an `[app]-[version]-source.tar.gz` created with `git archive` from the immutable upstream commit, without build outputs or modified files.
 - **Release Integrity**: Workflows validate an exact artifact manifest, generate `SHA256SUMS`, and publish GitHub build-provenance attestations before creating a Release.
 - **Least Privilege**: Build jobs are read-only, external checkouts do not persist credentials, and only the final release job receives write and attestation permissions.
+- **Hosted Runner Shortage Recovery**: [`rerun-runner-shortage.yml`](.github/workflows/rerun-runner-shortage.yml) automatically detects 0-step jobs cancelled by GitHub-hosted runner capacity starvation (`not acquired by Runner of type hosted`) and reruns failed jobs (up to 2 retries) without rebuilding succeeded platforms.
 
 ### Linux AppImage compatibility
 
