@@ -1,0 +1,86 @@
+name: Rerun Hosted Runner Shortages
+
+on:
+  workflow_run:
+    workflows:
+      - APK Signer Pro Auto Build
+      - Asspp Auto Build
+      - Build CloudBox Android
+      - Build CloudBox iOS
+      - Build NoteSync
+      - Build PassVault
+      - c001apk Auto Build
+      - ChatGBeFree Auto Build
+      - DSH Desktop Auto Build
+      - DSH Go Auto Build
+      - FlowZ Auto Build
+      - Geranium Auto Build
+      - LibChecker Auto Build
+      - MuffinStore Auto Build
+      - OneDriveGUI Auto Build
+      - OPPO Health Export Auto Build
+      - Orion Store Auto Build
+      - Round Sync Auto Build
+      - RSSH Auto Build
+      - ShellRS Auto Build & Release
+      - shellwing Auto Build & Release
+      - Shizuku Auto Build
+      - Submarine Auto Build & Release
+    types:
+      - completed
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: '指定要检查并重跑的 Workflow Run ID（留空则扫描最近 48 小时因抢不到 Runner 取消的任务）'
+        required: false
+        default: ''
+  push:
+    branches:
+      - main
+    paths:
+      - .github/workflows/rerun-runner-shortage.yml
+      - .github/scripts/rerun-runner-shortage.py
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rerun-runner-shortage-${{ github.event.workflow_run.id || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  recover:
+    name: Recover hosted-runner starved jobs
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'push' ||
+      (
+        (github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled') &&
+        github.event.workflow_run.run_attempt < 3 &&
+        github.event.workflow_run.event != 'pull_request' &&
+        github.event.workflow_run.event != 'pull_request_target'
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+    steps:
+      - name: Checkout recovery script from default branch
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Evaluate and rerun hosted-runner starved jobs
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TARGET_RUN_ID: ${{ github.event.workflow_run.id }}
+          INPUT_RUN_ID: ${{ inputs.run_id }}
+          MAX_ATTEMPTS: '3'
+          BACKOFF_SECONDS: '60'
+          LOOKBACK_HOURS: '48'
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/rerun-runner-shortage.py
