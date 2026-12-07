@@ -266,10 +266,10 @@ index a8b3f2c..2ddbc87 100644
 -    bail!(DownloadError::LinksUnsupported)
 -}
 diff --git a/crates/shellrs-ssh/src/sftp/tests.rs b/crates/shellrs-ssh/src/sftp/tests.rs
-index 496566a..3290ce8 100644
+index 4d18469..de2a1d2 100644
 --- a/crates/shellrs-ssh/src/sftp/tests.rs
 +++ b/crates/shellrs-ssh/src/sftp/tests.rs
-@@ -1502,10 +1502,9 @@ fn download_copies_trees_links_and_empty_directories_in_order() {
+@@ -1505,10 +1505,9 @@ fn download_copies_trees_links_and_empty_directories_in_order() {
              assert_eq!(std::fs::read(root.join("零 字节")).unwrap(), b"");
              assert_eq!(std::fs::read(root.join("嵌套/b.txt")).unwrap(), b"nested");
              assert!(root.join("空").is_dir());
@@ -283,7 +283,7 @@ index 496566a..3290ce8 100644
              );
              assert!(!partial_path(&root.join("large.bin")).exists());
              assert_eq!(batch.meter.progress.failed(), 0);
-@@ -1526,6 +1525,35 @@ fn download_copies_trees_links_and_empty_directories_in_order() {
+@@ -1529,6 +1528,35 @@ fn download_copies_trees_links_and_empty_directories_in_order() {
      });
  }
  
@@ -319,7 +319,7 @@ index 496566a..3290ce8 100644
  #[test]
  fn download_resumes_from_the_partial_file_after_a_lost_connection() {
      runtime().block_on(async {
-@@ -1837,10 +1865,8 @@ fn openssh_protocol_downloads_lists_owners_and_changes_files_without_following_l
+@@ -1840,10 +1868,8 @@ fn openssh_protocol_downloads_lists_owners_and_changes_files_without_following_l
          .unwrap();
          assert_eq!(std::fs::read(out.join("树/文件.bin")).unwrap(), data);
          assert!(out.join("树/空目录").is_dir());
@@ -333,7 +333,7 @@ index 496566a..3290ce8 100644
          // Operations on the real server.
          let path =
 diff --git a/crates/shellrs-sync/src/store/s3.rs b/crates/shellrs-sync/src/store/s3.rs
-index a743ccb..5fac12f 100644
+index 43a21ce..b3d770c 100644
 --- a/crates/shellrs-sync/src/store/s3.rs
 +++ b/crates/shellrs-sync/src/store/s3.rs
 @@ -107,7 +107,7 @@ impl S3Store {
@@ -367,10 +367,10 @@ index adece39..53fe7f1 100644
          ("x.example", "b"),
          ("https://x.example", ""),
 diff --git a/crates/shellrs-sync/src/store/webdav.rs b/crates/shellrs-sync/src/store/webdav.rs
-index 0fd59bc..5f0a935 100644
+index f1a6ac6..0fcc964 100644
 --- a/crates/shellrs-sync/src/store/webdav.rs
 +++ b/crates/shellrs-sync/src/store/webdav.rs
-@@ -93,10 +93,31 @@ impl WebDavStore {
+@@ -97,10 +97,31 @@ impl WebDavStore {
          username: &str,
          password: &str,
          user_agent: &str,
@@ -404,10 +404,10 @@ index 0fd59bc..5f0a935 100644
          }
          base.set_query(None);
 diff --git a/crates/shellrs-sync/src/store/webdav_tests.rs b/crates/shellrs-sync/src/store/webdav_tests.rs
-index 7a8d7fb..7ee3114 100644
+index 361666f..7805ddc 100644
 --- a/crates/shellrs-sync/src/store/webdav_tests.rs
 +++ b/crates/shellrs-sync/src/store/webdav_tests.rs
-@@ -158,7 +158,12 @@ fn an_address_is_a_folder_and_paths_stay_in_it() {
+@@ -159,7 +159,12 @@ fn an_address_is_a_folder_and_paths_stay_in_it() {
          "https://dav.example/dav/My%20Sync/shellrs-sync/v1/vault.json"
      );
      assert!(store.url("../x", false).is_err());
@@ -421,7 +421,34 @@ index 7a8d7fb..7ee3114 100644
          assert!(WebDavStore::new(url, "me", "pw", "test").is_err(), "{url}");
      }
      assert!(!format!("{store:?}").contains("pw"));
-@@ -395,7 +400,7 @@ mod zspace {
+@@ -239,7 +244,7 @@ action and that other action failed.</p>
+ /// server wrote, without its markup: a bare status is all issue #120 had.
+ #[test]
+ fn a_refusal_names_the_request_and_says_what_the_server_wrote() {
+-    let store = WebDavStore::new(&refusing(424, FAILED_DEPENDENCY), "me", "pw", "test").unwrap();
++    let store = WebDavStore::new_for_test(&refusing(424, FAILED_DEPENDENCY), "me", "pw", "test").unwrap();
+     assert_eq!(
+         store.put(
+             "shellrs-sync/probe.tmp".into(),
+@@ -257,7 +262,7 @@ fn a_refusal_names_the_request_and_says_what_the_server_wrote() {
+ 
+     // A long explanation is cut short; none at all leaves the status.
+     let long: &'static str = Box::leak(format!("<p>{}</p>", "word ".repeat(100)).into_boxed_str());
+-    let store = WebDavStore::new(&refusing(424, long), "me", "pw", "test").unwrap();
++    let store = WebDavStore::new_for_test(&refusing(424, long), "me", "pw", "test").unwrap();
+     let Err(StoreError::Io(said)) = store.delete("file".into()) else {
+         panic!("a refusal");
+     };
+@@ -266,7 +271,7 @@ fn a_refusal_names_the_request_and_says_what_the_server_wrote() {
+         "{said}"
+     );
+     assert!(said.ends_with("…)"), "{said}");
+-    let store = WebDavStore::new(&refusing(507, ""), "me", "pw", "test").unwrap();
++    let store = WebDavStore::new_for_test(&refusing(507, ""), "me", "pw", "test").unwrap();
+     assert_eq!(
+         store.list("shellrs-sync".into()),
+         Err(StoreError::Unavailable(
+@@ -549,7 +554,7 @@ mod zspace {
  #[test]
  fn a_write_refused_with_412_for_a_missing_folder_makes_the_folder_and_keeps_its_condition() {
      let (url, state) = zspace::start();
@@ -430,7 +457,7 @@ index 7a8d7fb..7ee3114 100644
  
      // The vault, as `create_vault` writes it: into folders not there yet.
      store
-@@ -450,7 +455,7 @@ fn devices_sync_through_a_server_that_refuses_with_412_for_missing_folders() {
+@@ -604,7 +609,7 @@ fn devices_sync_through_a_server_that_refuses_with_412_for_missing_folders() {
      use crate::{FixedEnv, RecordData, SyncError, create_vault, unlock_vault};
  
      let (url, state) = zspace::start();
@@ -439,7 +466,7 @@ index 7a8d7fb..7ee3114 100644
      let keys = create_vault(&store, "correct horse", FAST, &mut FixedEnv::new(0, 3)).unwrap();
      // Set up there already: making it again says so.
      assert_eq!(
-@@ -546,7 +551,7 @@ mod server {
+@@ -700,7 +705,7 @@ mod server {
                      user.as_str(),
                  ),
              };
@@ -500,10 +527,10 @@ index dcf1c38..a4020d0 100644
 -pub const APP_KEY: &str = "A-US-1582708162";
 +pub const APP_KEY: &str = "";
 diff --git a/src/analytics/model.rs b/src/analytics/model.rs
-index 1261bc8..d836945 100644
+index a05319e..c787d4d 100644
 --- a/src/analytics/model.rs
 +++ b/src/analytics/model.rs
-@@ -400,19 +400,8 @@ fn clip(text: &str, chars: usize) -> String {
+@@ -425,19 +425,8 @@ fn clip(text: &str, chars: usize) -> String {
  /// Where an app key's events go: the key names Aptabase's region
  /// (`A-US-…`). `None` for a key ShellRS cannot send with, a self-hosted or
  /// malformed one.
@@ -525,7 +552,7 @@ index 1261bc8..d836945 100644
  }
  
  /// How a request went.
-@@ -803,25 +792,19 @@ mod tests {
+@@ -828,25 +817,19 @@ mod tests {
  
      #[test]
      fn the_region_comes_from_the_app_key() {
@@ -616,10 +643,10 @@ index 9ef8bc8..2bcd0a0 100644
      }
  
 diff --git a/src/main.rs b/src/main.rs
-index 391d3b6..8884d6f 100644
+index a321def..692f0f6 100644
 --- a/src/main.rs
 +++ b/src/main.rs
-@@ -141,9 +141,7 @@ fn main() {
+@@ -145,9 +145,7 @@ fn main() {
          })
          .detach();
      });
@@ -745,10 +772,10 @@ index c1064eb..1d04e1e 100644
      }
  }
 diff --git a/src/settings/model.rs b/src/settings/model.rs
-index 3baca19..60a5fd2 100644
+index 09aacc8..18341fa 100644
 --- a/src/settings/model.rs
 +++ b/src/settings/model.rs
-@@ -117,9 +117,9 @@ pub struct AssistantSettings {
+@@ -121,9 +121,9 @@ pub struct AssistantSettings {
  #[serde(rename_all = "snake_case")]
  pub enum AssistantApproval {
      /// 请求批准: every call is asked about.
@@ -759,7 +786,7 @@ index 3baca19..60a5fd2 100644
      ApproveForMe,
      /// 完全访问权限: nothing is asked about.
      FullAccess,
-@@ -607,7 +607,7 @@ impl Default for LocalTerminalSettings {
+@@ -616,7 +616,7 @@ impl Default for LocalTerminalSettings {
      fn default() -> Self {
          Self {
              shell: None,
@@ -768,7 +795,7 @@ index 3baca19..60a5fd2 100644
          }
      }
  }
-@@ -664,7 +664,7 @@ pub struct UpdateSettings {
+@@ -673,7 +673,7 @@ pub struct UpdateSettings {
  impl Default for UpdateSettings {
      fn default() -> Self {
          Self {
@@ -777,7 +804,7 @@ index 3baca19..60a5fd2 100644
              channel: Channel::of_this_build().unwrap_or(Channel::Stable),
          }
      }
-@@ -680,7 +680,7 @@ pub struct AnalyticsSettings {
+@@ -689,7 +689,7 @@ pub struct AnalyticsSettings {
  
  impl Default for AnalyticsSettings {
      fn default() -> Self {
@@ -786,7 +813,7 @@ index 3baca19..60a5fd2 100644
      }
  }
  
-@@ -1168,13 +1168,13 @@ mod tests {
+@@ -1191,13 +1191,13 @@ mod tests {
      /// 保留终端内容 is on in a file from before it, as in a new one.
      #[test]
      fn terminal_output_is_kept_unless_turned_off() {
@@ -804,7 +831,7 @@ index 3baca19..60a5fd2 100644
      }
  
      /// 界面字号: gpui-kit's 16 (14 on Windows) until changed, whole pixels
-@@ -1425,23 +1425,25 @@ mod tests {
+@@ -1474,23 +1474,25 @@ mod tests {
      #[test]
      fn automatic_updates_are_on_unless_the_file_says_otherwise() {
          let settings: AppSettings = serde_json::from_str("{}").unwrap();
@@ -839,7 +866,7 @@ index 3baca19..60a5fd2 100644
  
      #[test]
 diff --git a/src/update/build_info.rs b/src/update/build_info.rs
-index ef934e3..224cf75 100644
+index 334979c..0c777d5 100644
 --- a/src/update/build_info.rs
 +++ b/src/update/build_info.rs
 @@ -22,7 +22,7 @@ pub const APPLE_TEAM_ID: Option<&str> = option_env!("SHELLRS_APPLE_TEAM_ID");
@@ -851,7 +878,7 @@ index ef934e3..224cf75 100644
  
  /// The ShellRS website.
  pub const WEBSITE: &str = "https://shellrs.com";
-@@ -40,18 +40,9 @@ pub fn changelog_page(locale: &str) -> &'static str {
+@@ -41,18 +41,9 @@ pub fn changelog_page(locale: &str) -> &'static str {
      }
  }
  
@@ -873,7 +900,7 @@ index ef934e3..224cf75 100644
  
  /// Which stream of releases a copy follows. Beta also gets every stable
  /// release that is not behind it.
-@@ -79,9 +70,9 @@ impl Channel {
+@@ -80,9 +71,9 @@ impl Channel {
          }
      }
  
@@ -885,7 +912,7 @@ index ef934e3..224cf75 100644
      }
  
      pub fn manifest_url(self) -> String {
-@@ -100,14 +91,10 @@ mod tests {
+@@ -101,14 +92,10 @@ mod tests {
  
      #[test]
      fn each_channel_has_a_manifest_of_its_own() {
@@ -1166,19 +1193,19 @@ index 2a0b4bc..e38035f 100644
      }
  }
 diff --git a/src/workspace/workspace_view.rs b/src/workspace/workspace_view.rs
-index 0a321b5..6093945 100644
+index bb6db3e..c048485 100644
 --- a/src/workspace/workspace_view.rs
 +++ b/src/workspace/workspace_view.rs
-@@ -25,7 +25,7 @@ use gpui_kit::*;
- 
+@@ -26,7 +26,7 @@ use gpui_kit::*;
  use super::editors::describe_files;
  use super::front::follow_focus;
+ use super::legacy::LegacyTab;
 -use crate::analytics::{Analytics, AnalyticsServices, Counter};
 +use crate::analytics::Counter;
  use crate::app::ExplorerDispatch as _;
  use crate::app::{
      CenterTab, ClearTerminal, CloseActiveTab, CloseEditor, CloseExplorer, CloseLocalTerminal,
-@@ -65,7 +65,7 @@ use crate::host::{
+@@ -66,7 +66,7 @@ use crate::host::{
      open_quick_connect_dialog, open_temporary_connection_dialog,
  };
  use crate::i18n::t;
@@ -1187,7 +1214,7 @@ index 0a321b5..6093945 100644
  use crate::settings::{
      Appearance, DEFAULT_INTERFACE_FONT_SIZE, SettingsPanel, SettingsPanelEvent, SettingsStore,
      SettingsStoreEvent, WindowSettings,
-@@ -87,7 +87,7 @@ use crate::terminal::{
+@@ -88,7 +88,7 @@ use crate::terminal::{
      SharedSerialTerminalTransportProvider, SharedTelnetTerminalTransportProvider,
      SharedTerminalTransportFactory, TerminalCopy, TerminalPanel, TerminalPanelEvent, TerminalView,
  };
@@ -1196,7 +1223,7 @@ index 0a321b5..6093945 100644
  
  use super::{
      compose::COMPOSE_HEIGHT,
-@@ -350,25 +350,13 @@ impl Workspace {
+@@ -357,25 +357,13 @@ impl Workspace {
          this.compose.update(cx, |pane, _| {
              pane.keep_history(crate::app::compose_history_path())
          });

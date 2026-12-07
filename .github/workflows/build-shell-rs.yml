@@ -442,6 +442,18 @@ jobs:
           test -f target/release/shellrs-cli.exe
           git diff --exit-code Cargo.toml Cargo.lock
 
+      - name: Stage pinned ConPTY runtime when required by upstream
+        working-directory: ./app-src
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path 'scripts/windows-conpty.ps1') {
+            ./scripts/windows-conpty.ps1 target/release
+            if (-not (Test-Path 'target/release/conpty.dll') -or -not (Test-Path 'target/release/OpenConsole.exe')) {
+              throw 'ConPTY staging did not produce conpty.dll and OpenConsole.exe'
+            }
+          }
+
       - name: Verify zero MSVC runtime DLL dependency
         working-directory: ./app-src
         shell: pwsh
@@ -477,15 +489,20 @@ jobs:
           $stage = Join-Path $env:RUNNER_TEMP 'shellrs-portable'
           if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
           New-Item -ItemType Directory -Force -Path (Join-Path $stage 'data') | Out-Null
-          Copy-Item 'target\release\shellrs.exe', 'target\release\shellrs-cli.exe' $stage
+          $portableFiles = @('shellrs.exe', 'shellrs-cli.exe')
+          if (Test-Path 'target\release\conpty.dll') {
+            $portableFiles += @('conpty.dll', 'OpenConsole.exe')
+          }
+          Copy-Item ($portableFiles | ForEach-Object { "target\release\$_" }) $stage
           $zip = Join-Path $outDir "ShellRS-$version-windows-x86_64-portable.zip"
           Push-Location $stage
-          7z a -tzip -mx=9 $zip shellrs.exe shellrs-cli.exe data
+          7z a -tzip -mx=9 $zip @portableFiles data
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Pop-Location
           $entries = 7z l -slt $zip | Select-String '^Path = ' |
             ForEach-Object { $_.Line.Substring(7) } | Select-Object -Skip 1
-          if (Compare-Object @($entries) @('data', 'shellrs-cli.exe', 'shellrs.exe')) {
+          $expectedEntries = @($portableFiles + 'data' | Sort-Object)
+          if (Compare-Object @($entries) $expectedEntries) {
             throw "Portable zip entries mismatch: $($entries -join ', ')"
           }
           Get-ChildItem $outDir
