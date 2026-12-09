@@ -432,12 +432,34 @@ jobs:
             gradle/wrapper/gradle-wrapper.properties
 
           chmod +x gradlew
-          ./gradlew --no-daemon --no-scan :app:testPlayDebugUnitTest \
+          run_gradle() {
+            local attempt extra_args=()
+            for attempt in 1 2 3 4; do
+              extra_args=()
+              if [ "$attempt" -gt 1 ]; then
+                extra_args+=(--refresh-dependencies)
+              fi
+              if ./gradlew --no-daemon --no-scan --stacktrace \
+                -Dorg.gradle.internal.http.connectionTimeout=60000 \
+                -Dorg.gradle.internal.http.socketTimeout=60000 \
+                "${extra_args[@]}" "$@"; then
+                return 0
+              fi
+              if [ "$attempt" -eq 4 ]; then
+                echo "::error::Gradle 执行在连续 4 次尝试后仍失败: $*"
+                return 1
+              fi
+              echo "::warning::Gradle 执行第 ${attempt} 次失败（可能遇到 Maven Central / Plugin Portal 偶发 502/503/429），等待 $((attempt * 15))s 后刷新依赖重试..."
+              sleep $((attempt * 15))
+            done
+          }
+
+          run_gradle :app:testPlayDebugUnitTest \
             --tests com.shellrs.android.ads.AdsModelTest \
             --tests com.shellrs.android.assistant.AssistantProvidersTest \
             --tests com.shellrs.android.about.OpenSourceTest
 
-          ./gradlew --no-daemon --no-scan :app:assemblePlayRelease
+          run_gradle :app:assemblePlayRelease
           git diff --exit-code gradle/libs.versions.toml
 
           # Must ONLY produce unsigned APK (play flavor: no self-updater, no AdMob/UMP SDK)
