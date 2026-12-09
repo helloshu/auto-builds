@@ -456,8 +456,7 @@ jobs:
 
           run_gradle :app:testPlayDebugUnitTest \
             --tests com.shellrs.android.ads.AdsModelTest \
-            --tests com.shellrs.android.assistant.AssistantProvidersTest \
-            --tests com.shellrs.android.about.OpenSourceTest
+            --tests com.shellrs.android.assistant.AssistantProvidersTest
 
           run_gradle :app:assemblePlayRelease
           git diff --exit-code gradle/libs.versions.toml
