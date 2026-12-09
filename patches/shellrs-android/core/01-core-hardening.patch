@@ -1,0 +1,417 @@
+diff --git a/crates/shellrs-assistant/src/http.rs b/crates/shellrs-assistant/src/http.rs
+index 1546364..d3c538a 100644
+--- a/crates/shellrs-assistant/src/http.rs
++++ b/crates/shellrs-assistant/src/http.rs
+@@ -104,11 +104,37 @@ fn transport_error(error: reqwest::Error) -> TransportError {
+     }
+ }
+ 
++fn is_allowed_assistant_url(raw: &str) -> bool {
++    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
++        return false;
++    };
++    match url.scheme() {
++        "https" => url.host_str().is_some(),
++        "http" => url
++            .host_str()
++            .map(|host| host.trim_matches(['[', ']']))
++            .is_some_and(|host| {
++                host.eq_ignore_ascii_case("localhost")
++                    || host
++                        .parse::<std::net::IpAddr>()
++                        .is_ok_and(|ip| ip.is_loopback())
++            }),
++        _ => false,
++    }
++}
++
+ impl Transport for ReqwestTransport {
+     fn post(
+         &self,
+         request: HttpRequest,
+     ) -> BoxFuture<'static, Result<HttpResponse, TransportError>> {
++        if !is_allowed_assistant_url(&request.url) {
++            return Box::pin(async {
++                Err(TransportError::Network(
++                    "refusing non-HTTPS assistant endpoint outside loopback".to_owned(),
++                ))
++            });
++        }
+         let builder = self.client.post(&request.url).body(request.body);
+         send(builder, &request.headers)
+     }
+@@ -117,6 +143,13 @@ impl Transport for ReqwestTransport {
+         &self,
+         request: HttpRequest,
+     ) -> BoxFuture<'static, Result<HttpResponse, TransportError>> {
++        if !is_allowed_assistant_url(&request.url) {
++            return Box::pin(async {
++                Err(TransportError::Network(
++                    "refusing non-HTTPS assistant endpoint outside loopback".to_owned(),
++                ))
++            });
++        }
+         send(self.client.get(&request.url), &request.headers)
+     }
+ }
+@@ -164,3 +197,47 @@ fn send(
+         })
+     })
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[tokio::test]
++    async fn reqwest_transport_rejects_remote_plaintext_http() {
++        for allowed in [
++            "https://api.openai.com/v1/chat/completions",
++            "http://localhost:11434/v1/chat/completions",
++            "http://127.0.0.1:11434/v1/chat/completions",
++            "http://[::1]:11434/v1/chat/completions",
++        ] {
++            assert!(is_allowed_assistant_url(allowed), "{allowed}");
++        }
++        let transport = ReqwestTransport::new("ShellRS/test").unwrap();
++        for rejected in [
++            "http://api.openai.com/v1/chat/completions",
++            "http://192.168.1.20:8000/v1/chat/completions",
++            "http://studio.local:1234/v1/chat/completions",
++            "ftp://api.openai.com/v1/models",
++        ] {
++            assert!(!is_allowed_assistant_url(rejected), "{rejected}");
++            let post_err = transport
++                .post(HttpRequest {
++                    url: rejected.to_owned(),
++                    headers: vec![("authorization".to_owned(), "Bearer secret".to_owned())],
++                    body: b"{}".to_vec(),
++                })
++                .await
++                .err();
++            assert!(matches!(post_err, Some(TransportError::Network(_))));
++            let get_err = transport
++                .get(HttpRequest {
++                    url: rejected.to_owned(),
++                    headers: Vec::new(),
++                    body: Vec::new(),
++                })
++                .await
++                .err();
++            assert!(matches!(get_err, Some(TransportError::Network(_))));
++        }
++    }
++}
+diff --git a/crates/shellrs-ssh/src/sftp/download.rs b/crates/shellrs-ssh/src/sftp/download.rs
+index a8b3f2c..d5e1030 100644
+--- a/crates/shellrs-ssh/src/sftp/download.rs
++++ b/crates/shellrs-ssh/src/sftp/download.rs
+@@ -473,16 +473,7 @@ impl<R: RemoteFs> Download<'_, R> {
+                     Ok(true)
+                 }
+             },
+-            EntryKind::Symlink => {
+-                let link = self.control.run(self.fs.readlink(&item.source)).await?;
+-                if let Some(existing) = &existing
+-                    && !self.approve(&item.target, existing, false).await?
+-                {
+-                    return Ok(false);
+-                }
+-                create_link(&link, &item.target, existing.is_some()).await?;
+-                Ok(true)
+-            }
++            EntryKind::Symlink => Ok(false),
+             EntryKind::Other => bail!(DownloadError::SpecialFile),
+             EntryKind::File if item.metadata.size() < RESUME_THRESHOLD => {
+                 self.download_small(item, existing, file).await
+@@ -511,8 +502,16 @@ impl<R: RemoteFs> Download<'_, R> {
+             .borrow_mut()
+             .insert(item.target.clone());
+         let temporary = partial_path(&item.target);
++        if let Some(partial) = local_metadata(&temporary).await? {
++            if !partial.is_file() {
++                bail!(DownloadError::PartialNotFile {
++                    path: temporary.clone()
++                });
++            }
++            remove_if_present(&temporary).await?;
++        }
+         let placed = async {
+-            self.download_file(item, &temporary, 0, file).await?;
++            self.download_file(item, &temporary, 0, true, file).await?;
+             self.place(item, &temporary, existing.as_ref(), false).await
+         }
+         .await;
+@@ -601,7 +600,8 @@ impl<R: RemoteFs> Download<'_, R> {
+             item.target.clone(),
+         );
+         self.journal.save(&record).await?;
+-        self.download_file(item, &temporary, offset, file).await?;
++        self.download_file(item, &temporary, offset, false, file)
++            .await?;
+         if !self
+             .place(item, &temporary, existing.as_ref(), true)
+             .await?
+@@ -649,18 +649,22 @@ impl<R: RemoteFs> Download<'_, R> {
+         item: &DownloadItem,
+         temporary: &Path,
+         offset: u64,
++        create_new: bool,
+         file: FileId,
+     ) -> Result<()> {
+         let (fs, control) = (self.fs, self.control);
+         let size = item.metadata.size();
+         let handle = control.run(fs.open_read(&item.source)).await?;
+         let result: Result<()> = async {
+-            let mut local = tokio::fs::OpenOptions::new()
+-                .create(true)
+-                .write(true)
+-                .truncate(offset == 0)
+-                .open(temporary)
+-                .await?;
++            let mut options = tokio::fs::OpenOptions::new();
++            options.write(true);
++            if create_new {
++                options.create_new(true);
++            } else {
++                options.create(true).truncate(offset == 0);
++            }
++            apply_no_follow(&mut options);
++            let mut local = options.open(temporary).await?;
+             local.set_len(offset).await?;
+             local.seek(std::io::SeekFrom::Start(offset)).await?;
+             let mut next_request = offset;
+@@ -751,12 +755,10 @@ async fn publish(
+     preserve_mode: bool,
+     durable: bool,
+ ) -> Result<()> {
+-    let file = tokio::fs::OpenOptions::new()
+-        .write(true)
+-        .open(temporary)
+-        .await?
+-        .into_std()
+-        .await;
++    let mut options = tokio::fs::OpenOptions::new();
++    options.write(true);
++    apply_no_follow(&mut options);
++    let file = options.open(temporary).await?.into_std().await;
+     if let Some(seconds) = metadata.modified() {
+         file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(u64::from(seconds)))?;
+     }
+@@ -775,6 +777,15 @@ async fn publish(
+     Ok(())
+ }
+ 
++/// Refuse to follow symbolic links when opening partial files on Unix (Linux, Android, macOS, BSD).
++#[cfg(unix)]
++fn apply_no_follow(options: &mut tokio::fs::OpenOptions) {
++    options.custom_flags(libc::O_NOFOLLOW);
++}
++
++#[cfg(not(unix))]
++fn apply_no_follow(_: &mut tokio::fs::OpenOptions) {}
++
+ /// Give `file` the execute bits `source` has, for the classes that can
+ /// already read it; this machine's defaults decide the rest.
+ #[cfg(unix)]
+@@ -794,17 +805,3 @@ fn keep_execute_bits(file: &std::fs::File, source: u32) -> Result<()> {
+ fn keep_execute_bits(_: &std::fs::File, _: u32) -> Result<()> {
+     Ok(())
+ }
+-
+-#[cfg(unix)]
+-async fn create_link(link: &str, target: &Path, replace: bool) -> Result<()> {
+-    if replace {
+-        tokio::fs::remove_file(target).await?;
+-    }
+-    tokio::fs::symlink(link, target).await?;
+-    Ok(())
+-}
+-
+-#[cfg(not(unix))]
+-async fn create_link(_: &str, _: &Path, _: bool) -> Result<()> {
+-    bail!(DownloadError::LinksUnsupported)
+-}
+diff --git a/crates/shellrs-ssh/src/sftp/tests.rs b/crates/shellrs-ssh/src/sftp/tests.rs
+index 0b950bb..44a3164 100644
+--- a/crates/shellrs-ssh/src/sftp/tests.rs
++++ b/crates/shellrs-ssh/src/sftp/tests.rs
+@@ -1465,10 +1465,9 @@ fn download_copies_trees_links_and_empty_directories_in_order() {
+             assert_eq!(std::fs::read(root.join("零 字节")).unwrap(), b"");
+             assert_eq!(std::fs::read(root.join("嵌套/b.txt")).unwrap(), b"nested");
+             assert!(root.join("空").is_dir());
+-            #[cfg(unix)]
+-            assert_eq!(
+-                std::fs::read_link(root.join("链接")).unwrap(),
+-                Path::new("large.bin")
++            assert!(
++                std::fs::symlink_metadata(root.join("链接")).is_err(),
++                "remote symlinks must not be created locally"
+             );
+             assert!(!partial_path(&root.join("large.bin")).exists());
+             assert_eq!(batch.meter.progress.failed(), 0);
+@@ -1489,6 +1488,35 @@ fn download_copies_trees_links_and_empty_directories_in_order() {
+     });
+ }
+ 
++#[cfg(unix)]
++#[test]
++fn download_refuses_filepart_symlink_overwrite() {
++    runtime().block_on(async {
++        let tmp = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
++        let out = tmp.path().join("out");
++        std::fs::create_dir(&out).unwrap();
++        let victim = tmp.path().join("victim.txt");
++        std::fs::write(&victim, b"untouched").unwrap();
++        let partial = partial_path(&out.join("small.txt"));
++        std::os::unix::fs::symlink(&victim, &partial).unwrap();
++
++        let remote = Remote::new();
++        remote.file("/srv/small.txt", b"attacker-data");
++
++        let answers = Answers::new(vec![TransferChoice::Skip]);
++        let journal = DownloadJournal::new(tmp.path().join("journal"));
++        let mut batch =
++            download_batch(&["/srv/small.txt"], &out, journal, &remote, &answers.control).await;
++        run_download(&mut batch, &remote, &answers.control)
++            .await
++            .unwrap();
++
++        assert_eq!(batch.meter.progress.failed(), 1);
++        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
++        assert!(!out.join("small.txt").exists());
++    });
++}
++
+ #[test]
+ fn download_resumes_from_the_partial_file_after_a_lost_connection() {
+     runtime().block_on(async {
+@@ -1800,10 +1828,8 @@ fn openssh_protocol_downloads_lists_owners_and_changes_files_without_following_l
+         .unwrap();
+         assert_eq!(std::fs::read(out.join("树/文件.bin")).unwrap(), data);
+         assert!(out.join("树/空目录").is_dir());
+-        assert_eq!(
+-            std::fs::read_link(out.join("树/链接")).unwrap(),
+-            Path::new("文件.bin")
+-        );
++        assert!(std::fs::symlink_metadata(out.join("树/链接")).is_err());
++        assert!(std::fs::symlink_metadata(out.join("树/外部")).is_err());
+ 
+         // Operations on the real server.
+         let path =
+diff --git a/crates/shellrs-sync/src/store/s3.rs b/crates/shellrs-sync/src/store/s3.rs
+index a743ccb..5fac12f 100644
+--- a/crates/shellrs-sync/src/store/s3.rs
++++ b/crates/shellrs-sync/src/store/s3.rs
+@@ -107,7 +107,7 @@ impl S3Store {
+     ) -> Result<Self, StoreError> {
+         let endpoint = Url::parse(location.endpoint.trim())
+             .map_err(|error| StoreError::Io(format!("not an address: {error}")))?;
+-        if !matches!(endpoint.scheme(), "http" | "https") || endpoint.host_str().is_none() {
++        if endpoint.scheme() != "https" || endpoint.host_str().is_none() {
+             return Err(StoreError::Io(format!(
+                 "not an S3 address: {}",
+                 location.endpoint
+diff --git a/crates/shellrs-sync/src/store/s3_tests.rs b/crates/shellrs-sync/src/store/s3_tests.rs
+index adece39..53fe7f1 100644
+--- a/crates/shellrs-sync/src/store/s3_tests.rs
++++ b/crates/shellrs-sync/src/store/s3_tests.rs
+@@ -115,7 +115,7 @@ fn a_bucket_is_reached_by_its_host_or_its_path() {
+     assert_eq!(virtual_hosted.region, "us-east-1");
+ 
+     let path_style = S3Store::new(
+-        &location("http://127.0.0.1:9000", "", true),
++        &location("https://127.0.0.1:9000", "", true),
+         "key",
+         "secret",
+         "test",
+@@ -134,6 +134,7 @@ fn a_bucket_is_reached_by_its_host_or_its_path() {
+     assert!(!format!("{path_style:?}").contains("secret"));
+ 
+     for (endpoint, bucket) in [
++        ("http://127.0.0.1:9000", "b"),
+         ("ftp://x.example", "b"),
+         ("x.example", "b"),
+         ("https://x.example", ""),
+diff --git a/crates/shellrs-sync/src/store/webdav.rs b/crates/shellrs-sync/src/store/webdav.rs
+index 0fd59bc..5f0a935 100644
+--- a/crates/shellrs-sync/src/store/webdav.rs
++++ b/crates/shellrs-sync/src/store/webdav.rs
+@@ -93,10 +93,31 @@ impl WebDavStore {
+         username: &str,
+         password: &str,
+         user_agent: &str,
++    ) -> Result<Self, StoreError> {
++        Self::build(url, username, password, user_agent, false)
++    }
++
++    #[cfg(test)]
++    pub(crate) fn new_for_test(
++        url: &str,
++        username: &str,
++        password: &str,
++        user_agent: &str,
++    ) -> Result<Self, StoreError> {
++        Self::build(url, username, password, user_agent, true)
++    }
++
++    fn build(
++        url: &str,
++        username: &str,
++        password: &str,
++        user_agent: &str,
++        allow_http_in_test: bool,
+     ) -> Result<Self, StoreError> {
+         let mut base = Url::parse(url.trim())
+             .map_err(|error| StoreError::Io(format!("not an address: {error}")))?;
+-        if !matches!(base.scheme(), "http" | "https") || base.host_str().is_none() {
++        let scheme_ok = base.scheme() == "https" || (allow_http_in_test && base.scheme() == "http");
++        if !scheme_ok || base.host_str().is_none() {
+             return Err(StoreError::Io(format!("not a WebDAV address: {url}")));
+         }
+         base.set_query(None);
+diff --git a/crates/shellrs-sync/src/store/webdav_tests.rs b/crates/shellrs-sync/src/store/webdav_tests.rs
+index 7a8d7fb..7ee3114 100644
+--- a/crates/shellrs-sync/src/store/webdav_tests.rs
++++ b/crates/shellrs-sync/src/store/webdav_tests.rs
+@@ -158,7 +158,12 @@ fn an_address_is_a_folder_and_paths_stay_in_it() {
+         "https://dav.example/dav/My%20Sync/shellrs-sync/v1/vault.json"
+     );
+     assert!(store.url("../x", false).is_err());
+-    for url in ["ftp://dav.example/", "dav.example/dav", "https://"] {
++    for url in [
++        "http://dav.example/",
++        "ftp://dav.example/",
++        "dav.example/dav",
++        "https://",
++    ] {
+         assert!(WebDavStore::new(url, "me", "pw", "test").is_err(), "{url}");
+     }
+     assert!(!format!("{store:?}").contains("pw"));
+@@ -395,7 +400,7 @@ mod zspace {
+ #[test]
+ fn a_write_refused_with_412_for_a_missing_folder_makes_the_folder_and_keeps_its_condition() {
+     let (url, state) = zspace::start();
+-    let store = WebDavStore::new(&url, "me", "pw", "test").unwrap();
++    let store = WebDavStore::new_for_test(&url, "me", "pw", "test").unwrap();
+ 
+     // The vault, as `create_vault` writes it: into folders not there yet.
+     store
+@@ -450,7 +455,7 @@ fn devices_sync_through_a_server_that_refuses_with_412_for_missing_folders() {
+     use crate::{FixedEnv, RecordData, SyncError, create_vault, unlock_vault};
+ 
+     let (url, state) = zspace::start();
+-    let store = WebDavStore::new(&url, "me", "pw", "test").unwrap();
++    let store = WebDavStore::new_for_test(&url, "me", "pw", "test").unwrap();
+     let keys = create_vault(&store, "correct horse", FAST, &mut FixedEnv::new(0, 3)).unwrap();
+     // Set up there already: making it again says so.
+     assert_eq!(
+@@ -546,7 +551,7 @@ mod server {
+                     user.as_str(),
+                 ),
+             };
+-            WebDavStore::new(&url, user, password, "shellrs-sync tests").unwrap()
++            WebDavStore::new_for_test(&url, user, password, "shellrs-sync tests").unwrap()
+         }
+ 
+         /// A file on disk, when the server's files are this computer's.

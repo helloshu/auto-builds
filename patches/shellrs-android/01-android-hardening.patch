@@ -1,0 +1,603 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index a4705fe..f297e62 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -35,20 +35,7 @@ val releaseKey: Map<String, String>? = run {
+ /** A Gradle property, as `-Pshellrs.<name>=…` sets it. */
+ fun setting(name: String): String? = (findProperty("shellrs.$name") as String?)?.takeIf { it.isNotEmpty() }
+ 
+-/**
+- * The AdMob app and ad units, as iOS's (docs/ADS.md there): the repository has Google's test ones
+- * only, so that no build from it reaches the real AdMob account. A release workflow gives the real
+- * ones (-Pshellrs.admobAppId, -Pshellrs.bannerAdUnit, -Pshellrs.nativeAdUnit) to release builds;
+- * a debug build always asks for test ads. -Pshellrs.noAds=true builds without ads (a fork's, or
+- * for screenshots): no ad, no consent form, the SDK never started.
+- */
+-object GoogleTestAds {
+-    const val APP = "ca-app-pub-3940256099942544~3347511713"
+-    const val BANNER = "ca-app-pub-3940256099942544/6300978111"
+-    const val NATIVE = "ca-app-pub-3940256099942544/2247696110"
+-}
+-
+-val noAds = setting("noAds") == "true"
++// Hardened build: AdMob and UMP SDKs are removed at build time.
+ 
+ /**
+  * The version, from version.properties: versionName is the release's, versionCode one more with every
+@@ -91,15 +78,13 @@ android {
+             isMinifyEnabled = true
+             isShrinkResources = true
+             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+-            signingConfig = signingConfigs.getByName(if (releaseKey != null) "release" else "debug")
++            signingConfig = releaseKey?.let { signingConfigs.getByName("release") }
+             buildConfigField("String", "UPDATE_URL", "\"\"")
+             buildConfigField("String", "UPDATE_TEST_KEY", "\"\"")
+             buildConfigField("boolean", "UMP_DEBUG_EEA", "false")
+             buildConfigField("boolean", "INTENT_INSTALLER", "false")
+-            // The SDK reads the app's id when the app starts, ads or not.
+-            manifestPlaceholders["admobAppId"] = setting("admobAppId") ?: GoogleTestAds.APP
+-            buildConfigField("String", "BANNER_AD_UNIT", "\"${if (noAds) "" else setting("bannerAdUnit") ?: GoogleTestAds.BANNER}\"")
+-            buildConfigField("String", "NATIVE_AD_UNIT", "\"${if (noAds) "" else setting("nativeAdUnit") ?: GoogleTestAds.NATIVE}\"")
++            buildConfigField("String", "BANNER_AD_UNIT", "\"\"")
++            buildConfigField("String", "NATIVE_AD_UNIT", "\"\"")
+         }
+         debug {
+             // To try updating against a server of one's own: a manifest address in place of
+@@ -109,12 +94,9 @@ android {
+             buildConfigField("String", "UPDATE_TEST_KEY", "\"${setting("updateTestKey") ?: ""}\"")
+             // Updates opened in the system's installer, as on Xiaomi's phones: -Pshellrs.intentInstaller=true.
+             buildConfigField("boolean", "INTENT_INSTALLER", "${setting("intentInstaller") == "true"}")
+-            // Google's consent form as a user in the EEA sees it, to try it: -Pshellrs.umpDebugEea=true.
+-            buildConfigField("boolean", "UMP_DEBUG_EEA", "${setting("umpDebugEea") == "true"}")
+-            // Test ads only: they may be tapped, and count for no one.
+-            manifestPlaceholders["admobAppId"] = GoogleTestAds.APP
+-            buildConfigField("String", "BANNER_AD_UNIT", "\"${if (noAds) "" else GoogleTestAds.BANNER}\"")
+-            buildConfigField("String", "NATIVE_AD_UNIT", "\"${if (noAds) "" else GoogleTestAds.NATIVE}\"")
++            buildConfigField("boolean", "UMP_DEBUG_EEA", "false")
++            buildConfigField("String", "BANNER_AD_UNIT", "\"\"")
++            buildConfigField("String", "NATIVE_AD_UNIT", "\"\"")
+         }
+     }
+ 
+@@ -215,8 +197,6 @@ dependencies {
+     implementation(libs.androidx.camera.lifecycle)
+     implementation(libs.androidx.camera.compose)
+     implementation(libs.markdown.renderer.m3)
+-    implementation(libs.play.services.ads)
+-    implementation(libs.user.messaging.platform)
+     debugImplementation(libs.compose.ui.tooling)
+ 
+     testImplementation(libs.junit)
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 7916e50..9a140b1 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -1,6 +1,5 @@
+ <?xml version="1.0" encoding="utf-8"?>
+-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+-    xmlns:tools="http://schemas.android.com/tools">
++<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+ 
+     <uses-permission android:name="android.permission.INTERNET" />
+     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+@@ -11,11 +10,6 @@
+     <uses-permission android:name="android.permission.CAMERA" />
+     <uses-feature android:name="android.hardware.camera" android:required="false" />
+     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
+-    <!-- The ads never use the advertising ID, as iOS's never ask for tracking: the SDK's
+-         permissions to read it, Play services' and the Privacy Sandbox's, are taken out. The
+-         sandbox's attribution (as iOS's SKAdNetwork) and topics stay -->
+-    <uses-permission android:name="com.google.android.gms.permission.AD_ID" tools:node="remove" />
+-    <uses-permission android:name="android.permission.ACCESS_ADSERVICES_AD_ID" tools:node="remove" />
+ 
+     <!--
+         No backup: the private keys are in the data folder, and the Keystore key the passwords
+@@ -31,10 +25,6 @@
+         android:label="ShellRS"
+         android:supportsRtl="true"
+         android:theme="@android:style/Theme.Material.NoActionBar">
+-        <!-- AdMob's app: Google's test one, but in a release build given the real one -->
+-        <meta-data
+-            android:name="com.google.android.gms.ads.APPLICATION_ID"
+-            android:value="${admobAppId}" />
+         <!-- Not made again on a turn, a resize or a change of language or appearance. Coming back,
+              the on-screen keyboard is as it was left, as on iOS, rather than up for the terminal. -->
+         <activity
+diff --git a/app/src/main/java/com/shellrs/android/ads/AdViews.kt b/app/src/main/java/com/shellrs/android/ads/AdViews.kt
+index 3edc1c5..96c427a 100644
+--- a/app/src/main/java/com/shellrs/android/ads/AdViews.kt
++++ b/app/src/main/java/com/shellrs/android/ads/AdViews.kt
+@@ -1,241 +1,24 @@
+ package com.shellrs.android.ads
+ 
+-import android.annotation.SuppressLint
+-import android.content.Context
+-import android.graphics.Typeface
+-import android.graphics.drawable.GradientDrawable
+-import android.text.TextUtils
+-import android.util.TypedValue
+-import android.view.Gravity
+-import android.view.View
+-import android.view.ViewGroup
+-import android.widget.FrameLayout
+-import android.widget.ImageView
+-import android.widget.LinearLayout
+-import android.widget.TextView
+-import androidx.compose.foundation.layout.fillMaxWidth
+-import androidx.compose.foundation.layout.height
+-import androidx.compose.foundation.layout.padding
+ import androidx.compose.foundation.lazy.LazyListScope
+-import androidx.compose.foundation.shape.RoundedCornerShape
+-import androidx.compose.material3.Card
+-import androidx.compose.material3.CardDefaults
+ import androidx.compose.material3.MaterialTheme
+ import androidx.compose.runtime.Composable
+-import androidx.compose.runtime.LaunchedEffect
+ import androidx.compose.ui.Modifier
+ import androidx.compose.ui.graphics.Color
+-import androidx.compose.ui.graphics.toArgb
+-import androidx.compose.ui.unit.dp
+-import androidx.compose.ui.viewinterop.AndroidView
+-import com.google.android.gms.ads.AdView
+-import com.google.android.gms.ads.nativead.AdChoicesView
+-import com.google.android.gms.ads.nativead.MediaView
+-import com.google.android.gms.ads.nativead.NativeAd
+-import com.google.android.gms.ads.nativead.NativeAdView
+-import com.shellrs.android.R
+ 
+-/** Loads the ad of [placement] while this shows and [active]: on showing it, and again once the ads are ready. */
++/** Hardened build: ad views and loaders are no-ops with no Google Ads SDK dependency. */
+ @Composable
+-fun LoadsAd(ads: AdsModel, placement: AdPlacement, active: Boolean = true) {
+-    LaunchedEffect(placement, active, ads.ready, ads.covered) {
+-        if (active && !ads.covered) {
+-            ads.prepare(placement)
+-        }
+-    }
+-}
++fun LoadsAd(ads: AdsModel, placement: AdPlacement, active: Boolean = true) {}
+ 
+-/** The ad of [placement] as an item of a list, between its sections: a native ad a card, a banner centred. */
+-fun LazyListScope.adItem(ads: AdsModel, placement: AdPlacement) {
+-    item(key = "ad-${placement.name}", contentType = "ad") {
+-        AdCard(ads, placement, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp))
+-    }
+-}
++fun LazyListScope.adItem(ads: AdsModel, placement: AdPlacement) {}
+ 
+-/**
+- * The ad of [placement] on its own: a native ad a card of [container] (a list's cards' colour by
+- * default), a banner as the SDK draws it. Nothing while there is no ad.
+- */
+ @Composable
+ fun AdCard(
+     ads: AdsModel,
+     placement: AdPlacement,
+     modifier: Modifier = Modifier,
+     container: Color = MaterialTheme.colorScheme.surfaceContainerLow,
+-) {
+-    val ad = ads.ad(placement) ?: return
+-    when (val content = ad.content) {
+-        is NativeAd -> Card(
+-            modifier,
+-            shape = RoundedCornerShape(12.dp),
+-            colors = CardDefaults.cardColors(containerColor = container),
+-        ) {
+-            NativeAdContent(content)
+-        }
+-        is AdView -> BannerAd(content, modifier)
+-    }
+-}
++) {}
+ 
+-/** The native ad of [placement] as a card of a grid, as 状态's on a wide window: as its hosts' cards look. */
+ @Composable
+-fun AdGridCard(ads: AdsModel, placement: AdPlacement, modifier: Modifier = Modifier) {
+-    val content = ads.ad(placement)?.content as? NativeAd ?: return
+-    Card(
+-        modifier.fillMaxWidth(),
+-        shape = RoundedCornerShape(16.dp),
+-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+-    ) {
+-        NativeAdContent(content)
+-    }
+-}
+-
+-/** A banner, its view kept by [AdsModel] so that a list's recomposing never loads another: moved into each frame that shows it. */
+-@Composable
+-private fun BannerAd(banner: AdView, modifier: Modifier) {
+-    AndroidView(
+-        factory = { FrameLayout(it) },
+-        update = { frame ->
+-            if (banner.parent !== frame) {
+-                (banner.parent as? ViewGroup)?.removeView(banner)
+-                frame.removeAllViews()
+-                frame.addView(banner, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+-            }
+-        },
+-        modifier = modifier.height(50.dp),
+-    )
+-}
+-
+-/** The colours a native ad's words take, from the theme around it. */
+-private data class AdColors(val text: Int, val secondary: Int, val action: Int, val onAction: Int)
+-
+-@Composable
+-private fun NativeAdContent(ad: NativeAd) {
+-    val scheme = MaterialTheme.colorScheme
+-    val colors = AdColors(scheme.onSurface.toArgb(), scheme.onSurfaceVariant.toArgb(), scheme.primary.toArgb(), scheme.onPrimary.toArgb())
+-    AndroidView(
+-        factory = { NativeAdCardView(it) },
+-        update = { it.show(ad, colors) },
+-        modifier = Modifier.fillMaxWidth(),
+-    )
+-}
+-
+-/**
+- * A native ad in the SDK's view of it (final, so held rather than extended), laid out as iOS's: its picture or video on the left, at least 120
+- * by 120 as the SDK requires; beside it the 广告 mark and the advertiser, the headline, the body
+- * and the action. The SDK puts its AdChoices mark in the top right corner of its view, whatever
+- * view it is given for it: so that a card's rounded corner never clips it, the padding is outside
+- * that view, and the first line keeps the corner free for it (谷歌广告 is about 49 wide). The SDK
+- * handles the taps on the whole ad.
+- */
+-@SuppressLint("ViewConstructor")
+-private class NativeAdCardView(context: Context) : FrameLayout(context) {
+-    private val ad = NativeAdView(context)
+-    private val media = MediaView(context)
+-    private val choices = AdChoicesView(context)
+-    private val badge = TextView(context)
+-    private val advertiser = TextView(context)
+-    private val headline = TextView(context)
+-    private val body = TextView(context)
+-    private val action = TextView(context)
+-    private var shown: NativeAd? = null
+-
+-    init {
+-        val padding = dp(12)
+-        media.setImageScaleType(ImageView.ScaleType.FIT_CENTER)
+-        media.clipToOutline = true
+-        media.background = rounded(dp(8).toFloat(), 0x00000000)
+-
+-        badge.text = context.getString(R.string.ads_badge)
+-        badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+-        badge.setTypeface(badge.typeface, Typeface.BOLD)
+-        badge.setTextColor(0xFFFFFFFF.toInt())
+-        // iOS's system orange.
+-        badge.background = rounded(dp(4).toFloat(), 0xFFFF9500.toInt())
+-        badge.setPadding(dp(4), dp(1), dp(4), dp(1))
+-        style(advertiser, 12f, lines = 1)
+-        style(headline, 16f, lines = 2)
+-        headline.setTypeface(headline.typeface, Typeface.BOLD)
+-        style(body, 13f, lines = 2)
+-        action.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+-        action.setTypeface(action.typeface, Typeface.BOLD)
+-        action.setPadding(dp(12), dp(5), dp(12), dp(5))
+-        action.maxLines = 1
+-
+-        val marks = LinearLayout(context).apply {
+-            orientation = LinearLayout.HORIZONTAL
+-            gravity = Gravity.CENTER_VERTICAL
+-            addView(badge, LinearLayout.LayoutParams(WRAP, WRAP))
+-            addView(advertiser, LinearLayout.LayoutParams(0, WRAP, 1f).apply { marginStart = dp(6) })
+-            addView(choices, LinearLayout.LayoutParams(dp(CHOICES_WIDTH), dp(CHOICES_HEIGHT)).apply { marginStart = dp(4) })
+-        }
+-        val words = LinearLayout(context).apply {
+-            orientation = LinearLayout.VERTICAL
+-            addView(marks, LinearLayout.LayoutParams(MATCH, WRAP))
+-            addView(headline, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(4) })
+-            addView(body, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(4) })
+-            addView(action, LinearLayout.LayoutParams(WRAP, WRAP).apply { topMargin = dp(8) })
+-        }
+-        val row = LinearLayout(context).apply {
+-            orientation = LinearLayout.HORIZONTAL
+-            addView(media, LinearLayout.LayoutParams(dp(120), dp(120)))
+-            addView(words, LinearLayout.LayoutParams(0, WRAP, 1f).apply { marginStart = padding })
+-        }
+-        ad.addView(row, LayoutParams(MATCH, WRAP))
+-        setPadding(padding, padding, padding, padding)
+-        addView(ad, LayoutParams(MATCH, WRAP))
+-
+-        ad.mediaView = media
+-        ad.headlineView = headline
+-        ad.bodyView = body
+-        ad.advertiserView = advertiser
+-        ad.callToActionView = action
+-        // Before the ad is set, or the SDK places the mark itself.
+-        ad.adChoicesView = choices
+-    }
+-
+-    fun show(native: NativeAd, colors: AdColors) {
+-        advertiser.setTextColor(colors.secondary)
+-        headline.setTextColor(colors.text)
+-        body.setTextColor(colors.secondary)
+-        action.setTextColor(colors.onAction)
+-        action.background = rounded(dp(8).toFloat(), colors.action)
+-        if (shown === native) {
+-            return
+-        }
+-        headline.text = native.headline
+-        native.mediaContent?.let { media.mediaContent = it }
+-        show(advertiser, native.advertiser)
+-        show(body, native.body)
+-        show(action, native.callToAction)
+-        // Last: it registers the views above and makes the ad tappable.
+-        ad.setNativeAd(native)
+-        shown = native
+-    }
+-
+-    private fun show(view: TextView, text: String?) {
+-        view.text = text
+-        view.visibility = if (text.isNullOrBlank()) View.GONE else View.VISIBLE
+-    }
+-
+-    private fun style(view: TextView, size: Float, lines: Int) {
+-        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, size)
+-        view.maxLines = lines
+-        view.ellipsize = TextUtils.TruncateAt.END
+-    }
+-
+-    private fun rounded(radius: Float, color: Int) = GradientDrawable().apply {
+-        cornerRadius = radius
+-        setColor(color)
+-    }
+-
+-    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+-
+-    private companion object {
+-        const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
+-        const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
+-
+-        /** The AdChoices mark's corner: 谷歌广告, the widest it shows, and its height. */
+-        const val CHOICES_WIDTH = 52
+-        const val CHOICES_HEIGHT = 16
+-    }
+-}
++fun AdGridCard(ads: AdsModel, placement: AdPlacement, modifier: Modifier = Modifier) {}
+diff --git a/app/src/main/java/com/shellrs/android/ads/GoogleAdsService.kt b/app/src/main/java/com/shellrs/android/ads/GoogleAdsService.kt
+index 0779ee5..74ca6d9 100644
+--- a/app/src/main/java/com/shellrs/android/ads/GoogleAdsService.kt
++++ b/app/src/main/java/com/shellrs/android/ads/GoogleAdsService.kt
+@@ -2,165 +2,24 @@ package com.shellrs.android.ads
+ 
+ import android.app.Activity
+ import android.app.Application
+-import android.util.Log
+-import com.google.android.gms.ads.AdListener
+-import com.google.android.gms.ads.AdLoader
+-import com.google.android.gms.ads.AdRequest
+-import com.google.android.gms.ads.AdSize
+-import com.google.android.gms.ads.AdView
+-import com.google.android.gms.ads.LoadAdError
+-import com.google.android.gms.ads.MobileAds
+-import com.google.android.gms.ads.nativead.NativeAd
+-import com.google.android.gms.ads.nativead.NativeAdOptions
+-import com.google.android.ump.ConsentDebugSettings
+-import com.google.android.ump.ConsentInformation
+-import com.google.android.ump.ConsentRequestParameters
+-import com.google.android.ump.UserMessagingPlatform
+-import com.shellrs.android.BuildConfig
+-import kotlinx.coroutines.suspendCancellableCoroutine
+-import kotlin.coroutines.resume
+-import kotlin.coroutines.resumeWithException
+ 
+-private const val TAG = "ShellRS.Ads"
++/** Hardened build: Google Mobile Ads and UMP consent SDKs are stripped at build time. */
++class GoogleAdsService private constructor() : AdsService {
++    override val formats: Set<AdFormat> = emptySet()
+ 
+-/**
+- * AdMob banners and native ads, after Google's consent form (UMP) where the law asks for one: the
+- * only file that talks to Google's SDKs, with the cards that show the ads (AdViews.kt). As iOS's
+- * `GoogleAdsService`. The ads never use the advertising ID (the manifest takes the SDK's
+- * permission out), as iOS's never ask for tracking.
+- *
+- * The consent form and a banner want the activity in front: [activity] gives it, or null while
+- * the app is in the background.
+- */
+-class GoogleAdsService private constructor(
+-    private val app: Application,
+-    private val activity: () -> Activity?,
+-    private val bannerUnit: String,
+-    private val nativeUnit: String,
+-) : AdsService {
+-    private val consent: ConsentInformation = UserMessagingPlatform.getConsentInformation(app)
++    override suspend fun gatherConsent(): Boolean = false
+ 
+-    override val formats: Set<AdFormat> = buildSet {
+-        if (bannerUnit.isNotEmpty()) add(AdFormat.BANNER)
+-        if (nativeUnit.isNotEmpty()) add(AdFormat.NATIVE)
+-    }
+-
+-    override suspend fun gatherConsent(): Boolean {
+-        val activity = activity()
+-        if (activity == null) {
+-            Log.i(TAG, "No activity in front for the consent form: asking again when the app comes forward")
+-            return consent.canRequestAds()
+-        }
+-        val parameters = ConsentRequestParameters.Builder().apply {
+-            // To see the form as a user in the EEA does: a debug build with -Pshellrs.umpDebugEea=true.
+-            if (BuildConfig.UMP_DEBUG_EEA) {
+-                setConsentDebugSettings(
+-                    ConsentDebugSettings.Builder(activity)
+-                        .setDebugGeography(ConsentDebugSettings.DebugGeography.DEBUG_GEOGRAPHY_EEA)
+-                        .build(),
+-                )
+-            }
+-        }.build()
+-        suspendCancellableCoroutine { done ->
+-            consent.requestConsentInfoUpdate(
+-                activity,
+-                parameters,
+-                {
+-                    UserMessagingPlatform.loadAndShowConsentFormIfRequired(activity) { error ->
+-                        error?.let { Log.w(TAG, "The consent form failed: ${it.message}") }
+-                        if (done.isActive) done.resume(Unit)
+-                    }
+-                },
+-                { error ->
+-                    // Offline, or the form would not load: what was agreed before holds.
+-                    Log.w(TAG, "Consent (UMP) failed: ${error.message}")
+-                    if (done.isActive) done.resume(Unit)
+-                },
+-            )
+-        }
+-        Log.i(TAG, "Consent status ${consent.consentStatus}, can request ads: ${consent.canRequestAds()}")
+-        return consent.canRequestAds()
+-    }
+-
+-    override fun startSdk() {
+-        // Off the main thread, as Google advises: it may take a moment.
+-        Thread({ MobileAds.initialize(app) }, "ads-init").start()
+-        Log.i(TAG, "The ads SDK started")
+-    }
+-
+-    override suspend fun load(format: AdFormat): Any = when (format) {
+-        AdFormat.BANNER -> loadBanner()
+-        AdFormat.NATIVE -> loadNative()
+-    }
++    override fun startSdk() {}
+ 
+-    /**
+-     * One banner, the standard 320 by 50, which fits beside the hosts on every phone. After that
+-     * the SDK refreshes it itself, as the ad unit says, while it shows.
+-     */
+-    private suspend fun loadBanner(): AdView = suspendCancellableCoroutine { done ->
+-        val banner = AdView(activity() ?: app)
+-        banner.setAdSize(AdSize.BANNER)
+-        banner.adUnitId = bannerUnit
+-        banner.adListener = object : AdListener() {
+-            override fun onAdLoaded() {
+-                if (done.isActive) done.resume(banner)
+-            }
++    override suspend fun load(format: AdFormat): Any = throw UnsupportedOperationException("ads disabled")
+ 
+-            override fun onAdFailedToLoad(error: LoadAdError) {
+-                if (done.isActive) {
+-                    banner.destroy()
+-                    done.resumeWithException(AdLoadFailed(error.message))
+-                }
+-            }
+-        }
+-        done.invokeOnCancellation { banner.destroy() }
+-        banner.loadAd(AdRequest.Builder().build())
+-    }
+-
+-    /** One native ad, its AdChoices mark in the top right corner as on iOS. */
+-    private suspend fun loadNative(): NativeAd = suspendCancellableCoroutine { done ->
+-        val loader = AdLoader.Builder(activity() ?: app, nativeUnit)
+-            .forNativeAd { ad ->
+-                if (done.isActive) done.resume(ad) else ad.destroy()
+-            }
+-            .withAdListener(object : AdListener() {
+-                override fun onAdFailedToLoad(error: LoadAdError) {
+-                    if (done.isActive) done.resumeWithException(AdLoadFailed(error.message))
+-                }
+-            })
+-            .withNativeAdOptions(NativeAdOptions.Builder().setAdChoicesPlacement(NativeAdOptions.ADCHOICES_TOP_RIGHT).build())
+-            .build()
+-        loader.loadAd(AdRequest.Builder().build())
+-    }
++    override fun release(content: Any) {}
+ 
+-    override fun release(content: Any) {
+-        when (content) {
+-            is NativeAd -> content.destroy()
+-            is AdView -> content.destroy()
+-        }
+-    }
+-
+-    override val privacyOptionsRequired: Boolean
+-        get() = consent.privacyOptionsRequirementStatus == ConsentInformation.PrivacyOptionsRequirementStatus.REQUIRED
+-
+-    override fun showPrivacyOptions() {
+-        val activity = activity() ?: return
+-        UserMessagingPlatform.showPrivacyOptionsForm(activity) { error ->
+-            error?.let { Log.w(TAG, "The privacy options form failed: ${it.message}") }
+-        }
+-    }
++    override val privacyOptionsRequired: Boolean = false
+ 
+-    class AdLoadFailed(message: String) : Exception(message)
++    override fun showPrivacyOptions() {}
+ 
+     companion object {
+-        /** This build's: none without an ad unit (-Pshellrs.noAds=true). */
+-        fun of(app: Application, activity: () -> Activity?): GoogleAdsService? {
+-            val banner = BuildConfig.BANNER_AD_UNIT
+-            val native = BuildConfig.NATIVE_AD_UNIT
+-            if (banner.isEmpty() && native.isEmpty()) {
+-                return null
+-            }
+-            return GoogleAdsService(app, activity, banner, native)
+-        }
++        fun of(app: Application, activity: () -> Activity?): GoogleAdsService? = null
+     }
+ }
+diff --git a/app/src/main/java/com/shellrs/android/assistant/AssistantModel.kt b/app/src/main/java/com/shellrs/android/assistant/AssistantModel.kt
+index 2b0576b..422561a 100644
+--- a/app/src/main/java/com/shellrs/android/assistant/AssistantModel.kt
++++ b/app/src/main/java/com/shellrs/android/assistant/AssistantModel.kt
+@@ -54,7 +54,7 @@ class AssistantModel(
+             settings.assistantEnabled = value
+         }
+ 
+-    private var chosenApproval by mutableStateOf(approvalOf(settings.assistantApproval) ?: Approval.APPROVE_FOR_ME)
++    private var chosenApproval by mutableStateOf(approvalOf(settings.assistantApproval) ?: Approval.ASK)
+ 
+     /** 批准方式 for new conversations: 帮我批准 from the factory, as on the desktop. */
+     var approval: Approval
+diff --git a/app/src/main/java/com/shellrs/android/status/StatusScreen.kt b/app/src/main/java/com/shellrs/android/status/StatusScreen.kt
+index 0e124a7..d9d85e1 100644
+--- a/app/src/main/java/com/shellrs/android/status/StatusScreen.kt
++++ b/app/src/main/java/com/shellrs/android/status/StatusScreen.kt
+@@ -94,7 +94,6 @@ import androidx.compose.ui.unit.Dp
+ import androidx.compose.ui.unit.dp
+ import androidx.compose.ui.window.Dialog
+ import androidx.compose.ui.window.DialogProperties
+-import com.google.android.gms.ads.nativead.NativeAd
+ import com.shellrs.android.R
+ import com.shellrs.android.ads.AdGridCard
+ import com.shellrs.android.ads.AdPlacement
+@@ -222,7 +221,7 @@ private fun StatusList(model: AppModel) {
+             ) {
+                 items(hosts.take(1), key = { it.publicId }) { card(it) }
+                 // Only an ad that is there takes a cell: none yet, none to be had or none built in leaves no gap.
+-                if (showsAd && model.ads.ad(AdPlacement.WIDE_STATUS)?.content is NativeAd) {
++                if (showsAd && model.ads.ad(AdPlacement.WIDE_STATUS) != null) {
+                     item(key = "ad", contentType = "ad") { AdGridCard(model.ads, AdPlacement.WIDE_STATUS) }
+                 }
+                 items(hosts.drop(1), key = { it.publicId }) { card(it) }
+diff --git a/app/src/test/java/com/shellrs/android/ads/AdsModelTest.kt b/app/src/test/java/com/shellrs/android/ads/AdsModelTest.kt
+index 81a9e99..766f28d 100644
+--- a/app/src/test/java/com/shellrs/android/ads/AdsModelTest.kt
++++ b/app/src/test/java/com/shellrs/android/ads/AdsModelTest.kt
+@@ -169,11 +169,10 @@ class AdsModelTest {
+         assertTrue(ads.ad(AdPlacement.SESSIONS) != null)
+     }
+ 
+-    /** As iOS's debugBuildsAskForGoogleTestAdsOnly: the real ad units go only into release builds. */
++    /** Hardened builds ship without ad units or Google Mobile Ads SDKs. */
+     @Test
+-    fun debugBuildsAskForGoogleTestAdsOnly() {
+-        val testPublisher = "ca-app-pub-3940256099942544/"
+-        assertTrue(BuildConfig.BANNER_AD_UNIT, BuildConfig.BANNER_AD_UNIT.startsWith(testPublisher))
+-        assertTrue(BuildConfig.NATIVE_AD_UNIT, BuildConfig.NATIVE_AD_UNIT.startsWith(testPublisher))
++    fun hardenedBuildsDisableAllAdUnits() {
++        assertEquals("", BuildConfig.BANNER_AD_UNIT)
++        assertEquals("", BuildConfig.NATIVE_AD_UNIT)
+     }
+ }
+diff --git a/app/src/test/java/com/shellrs/android/assistant/AssistantProvidersTest.kt b/app/src/test/java/com/shellrs/android/assistant/AssistantProvidersTest.kt
+index 1ad67cf..5a96d9e 100644
+--- a/app/src/test/java/com/shellrs/android/assistant/AssistantProvidersTest.kt
++++ b/app/src/test/java/com/shellrs/android/assistant/AssistantProvidersTest.kt
+@@ -103,7 +103,7 @@ class AssistantProvidersTest {
+     @Test
+     fun theDevicesChoicesAreKeptAsTheDesktopWritesThem() = TestMain.run {
+         assertFalse(assistant.enabled)
+-        assertEquals(Approval.APPROVE_FOR_ME, assistant.approval)
++        assertEquals(Approval.ASK, assistant.approval)
+         assistant.enabled = true
+         assistant.approval = Approval.FULL_ACCESS
+         assertTrue(settings.assistantEnabled)

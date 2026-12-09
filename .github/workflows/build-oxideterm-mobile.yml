@@ -1,0 +1,556 @@
+name: OxideTerm Mobile Auto Build & Release
+
+on:
+  schedule:
+    - cron: '53 22 * * *' # 每天北京时间 06:53，避开整点高峰
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '可选：强制编译指定的上游 Tag 版本 (例: v0.1.0)'
+        required: false
+        default: ''
+        type: string
+      force:
+        description: '即使本仓库已存在对应 Release 也强制重新编译发布'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-oxideterm-mobile-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  FLUTTER_VERSION: '3.50.0'
+  ANDROID_SDK_PLATFORM: '36'
+  ANDROID_BUILD_TOOLS: '36.0.0'
+  ANDROID_NDK_VERSION: '28.2.13676358'
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-version:
+    name: Check Version
+    runs-on: ubuntu-24.04
+    outputs:
+      has_new_version: ${{ steps.compare.outputs.has_new_version }}
+      app_id: ${{ steps.compare.outputs.app_id }}
+      upstream_tag: ${{ steps.compare.outputs.upstream_tag }}
+      upstream_sha: ${{ steps.compare.outputs.upstream_sha }}
+      release_tag: ${{ steps.compare.outputs.release_tag }}
+    steps:
+      - name: 获取上游最新正式 Tag 并检查本地 Release
+        id: compare
+        shell: bash
+        env:
+          APP_ID: oxideterm-mobile
+          UPSTREAM_REPO: AnalyseDeCircuit/OxideTerm-mobile
+          INPUT_TAG: ${{ inputs.tag }}
+          FORCE: ${{ inputs.force }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+$'
+
+          if [ -n "$INPUT_TAG" ]; then
+            UPSTREAM_TAG="$INPUT_TAG"
+          else
+            UPSTREAM_TAG=$(gh api --paginate "repos/${UPSTREAM_REPO}/releases?per_page=100" \
+              --jq '.[] | select((.draft | not) and (.prerelease | not)) | .tag_name' \
+              | grep -E "$TAG_RE" \
+              | awk '{raw=$0; norm=$0; sub(/^v/, "", norm); print norm "\t" raw}' \
+              | sort -V -k1,1 \
+              | tail -n 1 \
+              | cut -f2 || true)
+            if [ -z "$UPSTREAM_TAG" ]; then
+              UPSTREAM_TAG=$(gh api --paginate "repos/${UPSTREAM_REPO}/tags?per_page=100" --jq '.[].name' \
+                | grep -E "$TAG_RE" \
+                | awk '{raw=$0; norm=$0; sub(/^v/, "", norm); print norm "\t" raw}' \
+                | sort -V -k1,1 \
+                | tail -n 1 \
+                | cut -f2 || true)
+            fi
+          fi
+
+          UPSTREAM_TAG="${UPSTREAM_TAG#refs/tags/}"
+          if [ -z "$UPSTREAM_TAG" ] || ! git check-ref-format "refs/tags/${UPSTREAM_TAG}"; then
+            echo "::error::无法获取有效的上游标签: ${UPSTREAM_TAG:-<empty>}"
+            exit 1
+          fi
+          if ! [[ "$UPSTREAM_TAG" =~ $TAG_RE ]]; then
+            echo "::error::上游标签 ${UPSTREAM_TAG} 不符合正式版格式 (vX.Y.Z)"
+            exit 1
+          fi
+
+          ENCODED_UPSTREAM_TAG=$(jq -rn --arg value "$UPSTREAM_TAG" '$value | @uri')
+          UPSTREAM_SHA=$(gh api "repos/${UPSTREAM_REPO}/commits/${ENCODED_UPSTREAM_TAG}" --jq '.sha')
+          if ! [[ "$UPSTREAM_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::无法把 ${UPSTREAM_TAG} 解析为 40 位固定提交 SHA"
+            exit 1
+          fi
+
+          RELEASE_TAG="${APP_ID}-${UPSTREAM_TAG}"
+          {
+            echo "app_id=$APP_ID"
+            echo "upstream_tag=$UPSTREAM_TAG"
+            echo "upstream_sha=$UPSTREAM_SHA"
+            echo "release_tag=$RELEASE_TAG"
+          } >> "$GITHUB_OUTPUT"
+
+          if [ -n "$INPUT_TAG" ] || [ "$FORCE" = "true" ]; then
+            echo "has_new_version=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          ENCODED_RELEASE_TAG=$(jq -rn --arg value "$RELEASE_TAG" '$value | @uri')
+          STATUS=$(curl -sS --retry 2 --retry-delay 5 -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H 'Accept: application/vnd.github+json' \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${ENCODED_RELEASE_TAG}")
+          case "$STATUS" in
+            200) echo "has_new_version=false" >> "$GITHUB_OUTPUT" ;;
+            404) echo "has_new_version=true" >> "$GITHUB_OUTPUT" ;;
+            *)
+              echo "::error::检查 ${RELEASE_TAG} 时 GitHub API 返回 HTTP ${STATUS}"
+              exit 1
+              ;;
+          esac
+
+  validate-android-signing:
+    name: Validate Android release signing secrets
+    needs: check-version
+    if: needs.check-version.outputs.has_new_version == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require a persistent Android signing identity
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::缺少必需的 Android 签名 Secret: $name"
+              exit 1
+            fi
+          done
+
+  archive-source:
+    name: Archive clean upstream source
+    needs: check-version
+    if: needs.check-version.outputs.has_new_version == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout immutable upstream commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: AnalyseDeCircuit/OxideTerm-mobile
+          ref: ${{ needs.check-version.outputs.upstream_sha }}
+          path: app-src
+          persist-credentials: false
+
+      - name: Create source archive from tracked files
+        shell: bash
+        env:
+          APP_ID: ${{ needs.check-version.outputs.app_id }}
+          UPSTREAM_TAG: ${{ needs.check-version.outputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          VERSION="${UPSTREAM_TAG#v}"
+          SRC_NAME="${APP_ID}-${VERSION}-source"
+          mkdir -p source-assets
+          git -C app-src archive --format=tar --prefix="${SRC_NAME}/" HEAD \
+            | gzip -n -9 > "source-assets/${SRC_NAME}.tar.gz"
+          gzip -t "source-assets/${SRC_NAME}.tar.gz"
+          test -s "source-assets/${SRC_NAME}.tar.gz"
+
+      - name: Upload source archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: source-oxideterm-mobile
+          path: source-assets/*.tar.gz
+          if-no-files-found: error
+          retention-days: 5
+
+  build-android:
+    name: Build Android Unsigned APKs (3 ABIs)
+    needs: [check-version, validate-android-signing]
+    if: needs.check-version.outputs.has_new_version == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout immutable upstream commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: AnalyseDeCircuit/OxideTerm-mobile
+          ref: ${{ needs.check-version.outputs.upstream_sha }}
+          fetch-depth: 0
+          path: app-src
+          persist-credentials: false
+
+      - name: Checkout build helper scripts from auto-builds
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          path: auto-builds
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Setup Java 21
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install Android SDK platform, build-tools, and NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash auto-builds/.github/scripts/install-android-sdk.sh \
+            "ndk;${ANDROID_NDK_VERSION}" \
+            "build-tools;${ANDROID_BUILD_TOOLS}" \
+            "platforms;android-${ANDROID_SDK_PLATFORM}"
+          test -f "${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}/source.properties"
+
+      - name: Setup Rust stable (Android targets)
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          targets: >-
+            aarch64-linux-android,
+            armv7-linux-androideabi,
+            x86_64-linux-android
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Build unsigned per-ABI Android APKs (no signing secrets)
+        working-directory: ./app-src
+        shell: bash
+        env:
+          UPSTREAM_TAG: ${{ needs.check-version.outputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          VERSION="${UPSTREAM_TAG#v}"
+          BUILD_NUMBER="$(git rev-list --count HEAD)"
+          flutter config --no-analytics --android-sdk "$ANDROID_HOME" --jdk-dir "$JAVA_HOME"
+
+          flutter pub get --enforce-lockfile
+          flutter gen-l10n
+
+          for attempt in 1 2 3; do
+            if flutter build apk --release --split-per-abi \
+              --build-name="$VERSION" \
+              --build-number="$BUILD_NUMBER"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::Android APK 构建在连续 3 次尝试后仍失败"
+              exit 1
+            fi
+            echo "::warning::flutter build apk 第 ${attempt} 次尝试失败，15 秒后重试..."
+            sleep 15
+          done
+
+          git diff --exit-code -- \
+            pubspec.lock \
+            native/cloud_sync/Cargo.lock \
+            native/terminal_regex/Cargo.lock
+
+          mkdir -p ../android-build-input
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            apk="build/app/outputs/flutter-apk/app-${abi}-release.apk"
+            test -s "$apk"
+            for native_lib in liboxide_mobile_sync.so liboxide_terminal_regex.so; do
+              if ! unzip -l "$apk" | grep -Fq "lib/${abi}/${native_lib}"; then
+                echo "::error::APK (${abi}) 缺少 Rust 原生库 lib/${abi}/${native_lib}"
+                exit 1
+              fi
+            done
+            cp "$apk" "../android-build-input/oxideterm-mobile-${VERSION}-android-${abi}-unsigned.apk"
+          done
+          ls -la ../android-build-input
+
+      - name: Upload Android signing inputs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: android-build-input-oxideterm-mobile
+          path: android-build-input/*.apk
+          if-no-files-found: error
+          retention-days: 1
+
+  sign-android:
+    name: Sign Android APKs in isolated job
+    needs: [check-version, build-android]
+    if: needs.check-version.outputs.has_new_version == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout trusted signing scripts from auto-builds
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Setup Java 21
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install Android build-tools
+        shell: bash
+        run: bash .github/scripts/install-android-sdk.sh "build-tools;${ANDROID_BUILD_TOOLS}"
+
+      - name: Download Android signing inputs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: android-build-input-oxideterm-mobile
+          path: android-input
+
+      - name: Sign and verify release APKs
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          UPSTREAM_TAG: ${{ needs.check-version.outputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          VERSION="${UPSTREAM_TAG#v}"
+
+          BUILD_TOOLS="$(find "${ANDROID_HOME}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          APKSIGNER="${BUILD_TOOLS}/apksigner"
+          test -x "$APKSIGNER"
+
+          SIGNING_DIR="$(mktemp -d)"
+          trap 'rm -rf "$SIGNING_DIR"' EXIT
+          (
+            umask 077
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\n\r ' | base64 --decode > "${SIGNING_DIR}/release.jks"
+          )
+
+          mkdir -p release-assets
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            INPUT="android-input/oxideterm-mobile-${VERSION}-android-${abi}-unsigned.apk"
+            OUTPUT="release-assets/oxideterm-mobile-${VERSION}-android-${abi}.apk"
+            test -s "$INPUT"
+            bash .github/scripts/sign-apk.sh \
+              "$INPUT" \
+              "$OUTPUT" \
+              "${SIGNING_DIR}/release.jks" \
+              --expected-package com.oxideterm.oxideterm_mobile
+            "$APKSIGNER" verify --verbose --print-certs "$OUTPUT"
+            test -s "$OUTPUT"
+          done
+          ls -la release-assets
+
+      - name: Upload signed Android artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-oxideterm-mobile-android
+          path: release-assets/*.apk
+          if-no-files-found: error
+          retention-days: 5
+
+  build-ios:
+    name: Build iOS arm64 Unsigned IPA
+    needs: check-version
+    if: needs.check-version.outputs.has_new_version == 'true'
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: Checkout immutable upstream commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: AnalyseDeCircuit/OxideTerm-mobile
+          ref: ${{ needs.check-version.outputs.upstream_sha }}
+          fetch-depth: 0
+          path: app-src
+          persist-credentials: false
+
+      - name: Checkout verification scripts from auto-builds
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          path: auto-builds
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Setup Rust stable (iOS arm64 target)
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          targets: aarch64-apple-ios
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Build and verify unsigned iOS arm64 IPA
+        working-directory: ./app-src
+        shell: bash
+        env:
+          UPSTREAM_TAG: ${{ needs.check-version.outputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          VERSION="${UPSTREAM_TAG#v}"
+          BUILD_NUMBER="$(git rev-list --count HEAD)"
+
+          flutter config --no-analytics
+          flutter pub get --enforce-lockfile
+          flutter gen-l10n
+          flutter build ios --release --no-codesign \
+            --build-name="$VERSION" \
+            --build-number="$BUILD_NUMBER"
+
+          git diff --exit-code -- \
+            pubspec.lock \
+            native/cloud_sync/Cargo.lock \
+            native/terminal_regex/Cargo.lock
+
+          app_path="build/ios/iphoneos/Runner.app"
+          test -d "$app_path"
+          if ! find "$app_path" -iname '*oxide*' | grep -q .; then
+            echo "::error::Native Rust libraries were not bundled inside Runner.app"
+            exit 1
+          fi
+          if [ -d "${app_path}/_CodeSignature" ]; then
+            echo "::error::未签名构建不应生成顶层 Runner.app/_CodeSignature"
+            exit 1
+          fi
+
+          IPA_STAGE="${RUNNER_TEMP}/ipa-stage"
+          rm -rf "$IPA_STAGE" ../release-assets
+          mkdir -p "${IPA_STAGE}/Payload" ../release-assets
+          ditto "$app_path" "${IPA_STAGE}/Payload/Runner.app"
+          find "${IPA_STAGE}/Payload/Runner.app" -type d -name '_CodeSignature' -exec rm -rf {} +
+          find "${IPA_STAGE}/Payload/Runner.app" -type f -name 'embedded.mobileprovision' -delete
+
+          OUT_IPA="$(cd ../release-assets && pwd)/oxideterm-mobile-${VERSION}-ios-arm64-unsigned.ipa"
+          (cd "$IPA_STAGE" && zip -qry "$OUT_IPA" Payload)
+          rm -rf "$IPA_STAGE"
+
+          python3 ../auto-builds/.github/scripts/verify-unsigned-ipa.py "$OUT_IPA"
+          xcrun lipo "${app_path}/Runner" -verify_arch arm64
+          test -s "$OUT_IPA"
+          ls -la ../release-assets
+
+      - name: Upload unsigned iOS IPA artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-oxideterm-mobile-ios
+          path: release-assets/*.ipa
+          if-no-files-found: error
+          retention-days: 5
+
+  create-release:
+    name: Create GitHub Release
+    needs: [check-version, validate-android-signing, archive-source, build-android, sign-android, build-ios]
+    if: needs.check-version.outputs.has_new_version == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: artifacts
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Download source archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: artifacts
+          pattern: source-*
+          merge-multiple: true
+
+      - name: Verify complete artifact manifest
+        shell: bash
+        env:
+          APP_ID: ${{ needs.check-version.outputs.app_id }}
+          UPSTREAM_TAG: ${{ needs.check-version.outputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          VERSION="${UPSTREAM_TAG#v}"
+          EXPECTED=(
+            "${APP_ID}-${VERSION}-android-arm64-v8a.apk"
+            "${APP_ID}-${VERSION}-android-armeabi-v7a.apk"
+            "${APP_ID}-${VERSION}-android-x86_64.apk"
+            "${APP_ID}-${VERSION}-ios-arm64-unsigned.ipa"
+            "${APP_ID}-${VERSION}-source.tar.gz"
+          )
+
+          for name in "${EXPECTED[@]}"; do
+            COUNT=$(find artifacts -type f -name "$name" | wc -l)
+            if [ "$COUNT" -ne 1 ]; then
+              echo "::error::产物 $name 的数量应为 1，实际为 $COUNT"
+              exit 1
+            fi
+            test -s "artifacts/${name}"
+          done
+
+          ACTUAL_COUNT=$(find artifacts -type f | wc -l)
+          if [ "$ACTUAL_COUNT" -ne "${#EXPECTED[@]}" ]; then
+            echo "::error::发现未列入清单的产物；预期 ${#EXPECTED[@]} 个，实际 $ACTUAL_COUNT 个"
+            find artifacts -type f -print
+            exit 1
+          fi
+
+      - name: Generate SHA256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          CHECKSUM_FILE=$(mktemp)
+          cd artifacts
+          find . -type f ! -name SHA256SUMS -print0 \
+            | sort -z \
+            | xargs -0 sha256sum \
+            | sed 's#  \./#  #' > "$CHECKSUM_FILE"
+          mv "$CHECKSUM_FILE" SHA256SUMS
+          test -s SHA256SUMS
+
+      - name: Attest release artifacts
+        uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45 # v2
+        with:
+          subject-path: artifacts/**/*
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: ${{ needs.check-version.outputs.release_tag }}
+          target_commitish: ${{ github.ref_name }}
+          name: OxideTerm Mobile ${{ needs.check-version.outputs.upstream_tag }}
+          draft: false
+          prerelease: false
+          fail_on_unmatched_files: true
+          body: |
+            Automated unmodified build of [AnalyseDeCircuit/OxideTerm-mobile ${{ needs.check-version.outputs.upstream_tag }}](https://github.com/AnalyseDeCircuit/OxideTerm-mobile/releases/tag/${{ needs.check-version.outputs.upstream_tag }}).
+
+            Upstream commit: `${{ needs.check-version.outputs.upstream_sha }}`
+            - **Android (`arm64-v8a`, `armeabi-v7a`, `x86_64`)**: built with Flutter + Rust native libraries and signed in an isolated signing job using this repository's persistent Android release certificate (`com.oxideterm.oxideterm_mobile`).
+            - **iOS (`arm64` unsigned IPA)**: `oxideterm-mobile-*-ios-arm64-unsigned.ipa` is an **unsigned** `iphoneos` `arm64` IPA (contains no `_CodeSignature` or provisioning profile); sign and sideload with AltStore, SideStore, Sideloadly, or TrollStore.
+            - **Source archive**: clean upstream source snapshot created via `git archive`.
+
+            SHA-256 checksums are included in `SHA256SUMS`; GitHub build provenance is attached to the artifacts.
+          files: artifacts/**/*
+        env:
+          GITHUB_TOKEN: ${{ github.token }}

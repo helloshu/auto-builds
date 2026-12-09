@@ -20,8 +20,11 @@ on:
       - OneDriveGUI Auto Build
       - OPPO Health Export Auto Build
       - Orion Store Auto Build
+      - OxideTerm Auto Build & Release
+      - OxideTerm Mobile Auto Build & Release
       - Round Sync Auto Build
       - RSSH Auto Build
+      - ShellRS Android Auto Build & Release
       - ShellRS Auto Build & Release
       - shellwing Auto Build & Release
       - Shizuku Auto Build
