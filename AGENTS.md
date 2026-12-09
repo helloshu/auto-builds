@@ -5,7 +5,7 @@
 ## 1. 公开仓库零敏感信息红线（必检）
 
 - 本仓库包含两类工作流：
-  1. **公开开源项目构建**（如 `RSSH`、`LibChecker`、`Round Sync`、`Shizuku`、`OneDriveGUI`、`DSH NEXT`、`DSH Go` 等），构建产物直接发布在本仓 GitHub Releases。
+  1. **公开开源项目构建**（如 `OxideTerm`、`LibChecker`、`Round Sync`、`Shizuku`、`OneDriveGUI`、`DSH NEXT`、`DSH Go` 等），构建产物直接发布在本仓 GitHub Releases。
   2. **外部私有金库协同构建**（`build-passvault.yml`、`build-notesync.yml`、`build-cloudbox-android.yml`、`build-cloudbox-ios.yml`），通过 `.github/scripts/vault-api.sh` 与 `.github/scripts/transit-crypto.sh` 调度。
 - **严禁**在本仓库的任何文件、注释或 Git Commit Message 中写入私有金库项目的真实上游仓库名、应用包名、内部客户端凭据或密钥。
 - **每次提交前必须在仓库根目录运行脱敏检查脚本，确保退出码为 `0`**：
@@ -22,4 +22,4 @@
 ## 3. 双语文档与 Flatpak 联动规范
 
 - 新增或调整公开构建项目时，必须**同步更新**英文 [`README.md`](README.md) 与中文 [`README_ZH.md`](README_ZH.md) 的应用列表及架构说明。
-- 已接入 `helloshu/flatpak-hub` 的 Linux 应用（如 `RSSH`、`DSH NEXT`、`OneDriveGUI`）在发布 Release 后会通过 `repository_dispatch`（`event_type: upstream-release`）触发 Flatpak 软件源自动更新。
+- 已接入 `helloshu/flatpak-hub` 的 Linux 应用（如 `DSH NEXT`、`OneDriveGUI`）在发布 Release 后会通过 `repository_dispatch`（`event_type: upstream-release`）触发 Flatpak 软件源自动更新。

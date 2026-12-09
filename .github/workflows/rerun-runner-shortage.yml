@@ -10,7 +10,6 @@ on:
       - Build NoteSync
       - Build PassVault
       - c001apk Auto Build
-      - ChatGBeFree Auto Build
       - DSH Desktop Auto Build
       - DSH Go Auto Build
       - FlowZ Auto Build
@@ -23,12 +22,9 @@ on:
       - OxideTerm Auto Build & Release
       - OxideTerm Mobile Auto Build & Release
       - Round Sync Auto Build
-      - RSSH Auto Build
       - ShellRS Android Auto Build & Release
       - ShellRS Auto Build & Release
-      - shellwing Auto Build & Release
       - Shizuku Auto Build
-      - Submarine Auto Build & Release
     types:
       - completed
   workflow_dispatch:
