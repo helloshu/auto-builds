@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Automatically detect and rerun GitHub Actions runs cancelled by hosted-runner starvation.
+"""Automatically detect and rerun GitHub Actions runs broken by transient infrastructure errors.
 
-GitHub-hosted macOS (and occasionally Linux/Windows) runners intermittently cancel queued
-jobs after ~15 minutes before any step starts, recording:
-  - job conclusion: "cancelled" (or "failure")
-  - steps: [] (0 executed steps), runner_id: 0, runner_name: ""
-  - check-run annotation: "The job was not acquired by Runner of type hosted even after multiple attempts"
+Covers two transient GitHub Actions / Sigstore infrastructure failure classes:
+1. Hosted-runner starvation: GitHub-hosted macOS (and occasionally Linux/Windows) runners
+   intermittently cancel queued jobs after ~15 minutes before any step starts, recording
+   `steps: []`, `runner_id: 0`, and check-run annotation:
+   "The job was not acquired by Runner of type hosted even after multiple attempts"
+2. Sigstore / GitHub attestation service 5xx outages in `Attest release artifacts`:
+   e.g. "InternalError: error creating tlog entry - (500) unexpected result from transparency log"
+   before `Create GitHub Release` executes.
 
-When all non-starved jobs either succeeded, were skipped, or only failed in the downstream
+When all other jobs either succeeded, were skipped, or only failed in the downstream
 partial-matrix enforcement gate (`sign-and-publish`), this script triggers:
   - `POST .../rerun-failed-jobs` when intermediate artifacts are still intact (public workflows)
   - `POST .../rerun` when `cleanup-transit` already purged ephemeral transit bundles
@@ -37,6 +40,20 @@ STARVATION_PATTERNS = (
     "not acquired by runner",
     "runner of type hosted",
     "failed to resolve action download info",
+)
+TRANSIENT_ATTESTATION_STEP_NAMES = frozenset({"Attest release artifacts"})
+TRANSIENT_ATTESTATION_PATTERNS = (
+    "error creating tlog entry",
+    "unexpected result from transparency log",
+    "failed to fetch fulcio certificate",
+    "error signing certificate",
+    "(500)",
+    "(502)",
+    "(503)",
+    "(504)",
+    "service unavailable",
+    "bad gateway",
+    "gateway timeout",
 )
 DOWNSTREAM_MATRIX_GATE_STEPS = frozenset(
     {
@@ -145,6 +162,30 @@ def match_starvation_annotation(annotations: list[dict[str, Any]]) -> str:
         if any(pat in lowered for pat in STARVATION_PATTERNS):
             return message
     return ""
+
+
+def match_transient_attestation_annotation(annotations: list[dict[str, Any]]) -> str:
+    for item in annotations:
+        message = str(item.get("message") or "").strip()
+        lowered = message.lower()
+        if any(pat in lowered for pat in TRANSIENT_ATTESTATION_PATTERNS):
+            return message
+    return ""
+
+
+def is_transient_attestation_step_failure(job: dict[str, Any]) -> bool:
+    """Return True if the job failed solely in `Attest release artifacts` prior to creating a release."""
+    if job.get("conclusion") != "failure":
+        return False
+    steps = job.get("steps") or []
+    if not steps:
+        return False
+    failed_steps = [
+        str(s.get("name") or "")
+        for s in steps
+        if s.get("conclusion") in ("failure", "cancelled")
+    ]
+    return bool(failed_steps) and all(name in TRANSIENT_ATTESTATION_STEP_NAMES for name in failed_steps)
 
 
 def is_zero_step_unassigned_job(job: dict[str, Any]) -> bool:
@@ -284,18 +325,33 @@ def evaluate_run(
         return EvaluationDecision(run_id, workflow_name, attempt, False, "", "no jobs found in attempt")
 
     starved: list[StarvedJob] = []
-    starved_ids: set[int] = set()
+    recoverable_ids: set[int] = set()
+    has_starvation = False
+    has_transient_attestation = False
     for job in jobs:
-        if not is_zero_step_unassigned_job(job):
-            continue
         job_id = int(job["id"])
-        annotations = client.get_json(f"repos/{repo}/check-runs/{job_id}/annotations")
-        if not isinstance(annotations, list):
+        if is_zero_step_unassigned_job(job):
+            annotations = client.get_json(f"repos/{repo}/check-runs/{job_id}/annotations")
+            if isinstance(annotations, list):
+                matched_msg = match_starvation_annotation(annotations)
+                if matched_msg:
+                    starved.append(
+                        StarvedJob(job_id=job_id, name=str(job.get("name") or job_id), annotation=matched_msg)
+                    )
+                    recoverable_ids.add(job_id)
+                    has_starvation = True
             continue
-        matched_msg = match_starvation_annotation(annotations)
-        if matched_msg:
-            starved.append(StarvedJob(job_id=job_id, name=str(job.get("name") or job_id), annotation=matched_msg))
-            starved_ids.add(job_id)
+
+        if is_transient_attestation_step_failure(job):
+            annotations = client.get_json(f"repos/{repo}/check-runs/{job_id}/annotations")
+            if isinstance(annotations, list):
+                matched_msg = match_transient_attestation_annotation(annotations)
+                if matched_msg:
+                    starved.append(
+                        StarvedJob(job_id=job_id, name=str(job.get("name") or job_id), annotation=matched_msg)
+                    )
+                    recoverable_ids.add(job_id)
+                    has_transient_attestation = True
 
     if not starved:
         return EvaluationDecision(
@@ -304,13 +360,13 @@ def evaluate_run(
             attempt,
             False,
             "",
-            "no 0-step hosted-runner starvation annotation found",
+            "no 0-step hosted-runner starvation or transient attestation error annotation found",
         )
 
     unrelated_failures: list[str] = []
     for job in jobs:
         job_id = int(job["id"])
-        if job_id in starved_ids:
+        if job_id in recoverable_ids:
             continue
         j_conc = job.get("conclusion")
         if j_conc in ("success", "skipped", "neutral", None):
@@ -335,8 +391,14 @@ def evaluate_run(
     )
     action_suffix = "rerun" if purged_transit else "rerun-failed-jobs"
     endpoint = f"repos/{repo}/actions/runs/{run_id}/{action_suffix}"
+    if has_starvation and has_transient_attestation:
+        failure_desc = "hosted-runner starved / transient attestation failed job(s)"
+    elif has_transient_attestation:
+        failure_desc = "transient attestation failed job(s)"
+    else:
+        failure_desc = "hosted-runner starved job(s)"
     reason = (
-        f"detected {len(starved)} hosted-runner starved job(s); "
+        f"detected {len(starved)} {failure_desc}; "
         f"using {action_suffix}"
         + (" (transit bundle was purged by cleanup-transit)" if purged_transit else " (reusing passed jobs)")
     )

@@ -305,7 +305,142 @@ class RerunRunnerShortageTests(unittest.TestCase):
 
         decision = mod.evaluate_run(client, repo, run, max_attempts=3)
         self.assertFalse(decision.should_rerun)
-        self.assertIn("no 0-step hosted-runner starvation annotation", decision.reason)
+        self.assertIn("no 0-step hosted-runner starvation", decision.reason)
+
+    def test_transient_attestation_tlog_500_triggers_rerun_failed_jobs(self) -> None:
+        repo = "helloshu/auto-builds"
+        run = {
+            "id": 48760509294,
+            "name": "DSH Go Auto Build",
+            "workflow_id": 3003,
+            "status": "completed",
+            "conclusion": "failure",
+            "event": "schedule",
+            "head_branch": "main",
+            "run_attempt": 1,
+            "created_at": "2026-12-11T10:06:43Z",
+            "head_repository": {"full_name": repo},
+        }
+        jobs = [
+            {
+                "id": 149898891343,
+                "name": "Check Version",
+                "status": "completed",
+                "conclusion": "success",
+                "runner_id": 1001,
+                "runner_name": "GitHub Actions 1001",
+                "steps": [{"name": "Compare version with upstream", "conclusion": "success"}],
+            },
+            {
+                "id": 149899050201,
+                "name": "Build Android APKs (arm64 + x64)",
+                "status": "completed",
+                "conclusion": "success",
+                "runner_id": 1002,
+                "runner_name": "GitHub Actions 1002",
+                "steps": [{"name": "Upload Android signing inputs", "conclusion": "success"}],
+            },
+            {
+                "id": 149914058777,
+                "name": "Sign Android APKs in isolated job",
+                "status": "completed",
+                "conclusion": "success",
+                "runner_id": 1003,
+                "runner_name": "GitHub Actions 1003",
+                "steps": [{"name": "Upload signed Android artifacts", "conclusion": "success"}],
+            },
+            {
+                "id": 149914491102,
+                "name": "Create GitHub Release",
+                "status": "completed",
+                "conclusion": "failure",
+                "runner_id": 1004,
+                "runner_name": "GitHub Actions 1004",
+                "steps": [
+                    {"name": "Download signed Android artifacts", "conclusion": "success"},
+                    {"name": "Verify complete artifact manifest", "conclusion": "success"},
+                    {"name": "Generate SHA256 checksums", "conclusion": "success"},
+                    {"name": "Attest release artifacts", "conclusion": "failure"},
+                    {"name": "Create GitHub Release", "conclusion": "skipped"},
+                ],
+            },
+        ]
+        client = FakeGitHubClient(
+            {
+                "repos/helloshu/auto-builds/actions/workflows/3003/runs?per_page=15&branch=main": {
+                    "workflow_runs": [run]
+                },
+                "repos/helloshu/auto-builds/actions/runs/48760509294/attempts/1/jobs?per_page=100&page=1": {
+                    "total_count": len(jobs),
+                    "jobs": jobs,
+                },
+                "repos/helloshu/auto-builds/check-runs/149914491102/annotations": [
+                    {
+                        "annotation_level": "failure",
+                        "message": "InternalError: error creating tlog entry - (500) unexpected result from transparency log",
+                    }
+                ],
+            }
+        )
+
+        decision = mod.evaluate_run(client, repo, run, max_attempts=3)
+        self.assertTrue(decision.should_rerun)
+        self.assertEqual(
+            decision.endpoint,
+            "repos/helloshu/auto-builds/actions/runs/48760509294/rerun-failed-jobs",
+        )
+        self.assertEqual(len(decision.starved_jobs), 1)
+        self.assertEqual(decision.starved_jobs[0].job_id, 149914491102)
+        self.assertIn("transient attestation failed job(s)", decision.reason)
+
+    def test_non_transient_attestation_input_error_is_not_rerun(self) -> None:
+        repo = "helloshu/auto-builds"
+        run = {
+            "id": 48760509999,
+            "name": "DSH Go Auto Build",
+            "workflow_id": 3003,
+            "status": "completed",
+            "conclusion": "failure",
+            "event": "schedule",
+            "head_branch": "main",
+            "run_attempt": 1,
+            "created_at": "2026-12-11T10:06:43Z",
+            "head_repository": {"full_name": repo},
+        }
+        jobs = [
+            {
+                "id": 149914491199,
+                "name": "Create GitHub Release",
+                "status": "completed",
+                "conclusion": "failure",
+                "runner_id": 1004,
+                "runner_name": "GitHub Actions 1004",
+                "steps": [
+                    {"name": "Attest release artifacts", "conclusion": "failure"},
+                    {"name": "Create GitHub Release", "conclusion": "skipped"},
+                ],
+            }
+        ]
+        client = FakeGitHubClient(
+            {
+                "repos/helloshu/auto-builds/actions/workflows/3003/runs?per_page=15&branch=main": {
+                    "workflow_runs": [run]
+                },
+                "repos/helloshu/auto-builds/actions/runs/48760509999/attempts/1/jobs?per_page=100&page=1": {
+                    "total_count": 1,
+                    "jobs": jobs,
+                },
+                "repos/helloshu/auto-builds/check-runs/149914491199/annotations": [
+                    {
+                        "annotation_level": "failure",
+                        "message": 'missing "id-token" permission. Please add "permissions: id-token: write"',
+                    }
+                ],
+            }
+        )
+
+        decision = mod.evaluate_run(client, repo, run, max_attempts=3)
+        self.assertFalse(decision.should_rerun)
 
     def test_max_attempts_and_superseding_and_untrusted_guards(self) -> None:
         repo = "helloshu/auto-builds"

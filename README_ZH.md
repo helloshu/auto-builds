@@ -36,7 +36,7 @@
 - **干净源码归档**：每个 Release 都包含由固定上游提交通过 `git archive` 生成的 `[应用]-[版本]-source.tar.gz`，不会混入构建结果或构建时修改的文件。
 - **发布完整性**：创建 Release 前会核对精确产物清单、生成 `SHA256SUMS`，并发布 GitHub 构建来源证明。
 - **最小权限**：构建 Job 只有只读权限，外部 Checkout 不持久化凭据，只有最终发布 Job 获得写入与证明权限。
-- **Runner 容量不足自动重跑**：[`rerun-runner-shortage.yml`](.github/workflows/rerun-runner-shortage.yml) 会在任务因 GitHub 托管 Runner 容量不足（0 步未分配即被取消：`not acquired by Runner of type hosted`）时自动触发失败任务重跑（最多重试 2 次），直接复用已成功的其他平台构建产物。
+- **Runner 容量不足与签名证明服务偶发故障自动重跑**：[`rerun-runner-shortage.yml`](.github/workflows/rerun-runner-shortage.yml) 会在任务因 GitHub 托管 Runner 容量不足（0 步未分配即被取消：`not acquired by Runner of type hosted`）或构建来源证明服务偶发 5xx 故障（如 Sigstore 透明日志 `Attest release artifacts` 500 错误）时自动触发失败任务重跑（最多重试 2 次），直接复用已成功的构建产物。
 
 ---
 
