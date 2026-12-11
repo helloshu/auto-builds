@@ -141,6 +141,22 @@ source = "git+https://github.com/AnalyseDeCircuit/russh?rev={SAMPLE_GIT_SHA}#{SA
                 'pub const APP_KEY: &str = "A-US-1582708162";\n',
                 encoding="utf-8",
             )
+            (src / "src/analytics/model.rs").write_text(
+                """\
+pub fn endpoint(region: &str) -> Option<&'static str> {
+    match region {
+        "US" => Some("https://us.aptabase.com/api/v0/events"),
+        "EU" => Some("https://eu.aptabase.com/api/v0/events"),
+        _ => None,
+    }
+}
+#[cfg(test)]
+mod tests {
+    const T: &str = "https://us.aptabase.com/api/v0/events";
+}
+""",
+                encoding="utf-8",
+            )
             (src / "src/settings/model.rs").write_text(
                 """\
 pub enum AssistantApproval {
@@ -168,6 +184,9 @@ impl Default for AnalyticsSettings {
 
             self.assertNotIn("promotions.json", (src / "src/promotion/mod.rs").read_text(encoding="utf-8"))
             self.assertNotIn("A-US-1582708162", (src / "src/analytics/mod.rs").read_text(encoding="utf-8"))
+            prod_model = (src / "src/analytics/model.rs").read_text(encoding="utf-8").split("#[cfg(test)]")[0]
+            self.assertNotIn("aptabase.com", prod_model)
+            self.assertIn('"US" => None,', prod_model)
             self.assertEqual(first_settings, (src / "src/settings/model.rs").read_text(encoding="utf-8"))
             self.assertIn("#[default]\n    Ask,", first_settings)
             self.assertIn("keep_output: false", first_settings)

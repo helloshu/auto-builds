@@ -320,7 +320,7 @@ def prepare_shell_rs(src: Path) -> None:
         promo_mod.write_text(new_text, encoding="utf-8")
         log("sanitized PROMOTIONS_URL in src/promotion/mod.rs")
 
-    # 2. Strip Aptabase APP_KEY literal (double-lock alongside unset SHELLRS_UPDATE_CHANNEL)
+    # 2. Strip Aptabase APP_KEY & endpoint literals so .rodata carries zero Aptabase domains
     analytics_mod = src / "src" / "analytics" / "mod.rs"
     if analytics_mod.is_file():
         text = analytics_mod.read_text(encoding="utf-8")
@@ -331,6 +331,27 @@ def prepare_shell_rs(src: Path) -> None:
             raise HardeningError("Failed to sanitize Aptabase APP_KEY in src/analytics/mod.rs")
         analytics_mod.write_text(new_text, encoding="utf-8")
         log("sanitized Aptabase APP_KEY in src/analytics/mod.rs")
+
+    analytics_dir = src / "src" / "analytics"
+    if analytics_dir.is_dir():
+        for rs_file in sorted(analytics_dir.glob("*.rs")):
+            raw = rs_file.read_text(encoding="utf-8")
+            if "aptabase.com" not in raw:
+                continue
+            prod, sep, test_part = raw.partition("#[cfg(test)]")
+            new_prod = re.sub(
+                r'Some\(\s*"https?://[^"]*aptabase\.com[^"]*"\s*\)',
+                "None",
+                prod,
+            )
+            new_prod = re.sub(r'"https?://[^"]*aptabase\.com[^"]*"', '""', new_prod)
+            code_only = "\n".join(
+                ln for ln in new_prod.splitlines() if not ln.lstrip().startswith("//")
+            )
+            if "aptabase.com" in code_only:
+                raise HardeningError(f"Failed to sanitize aptabase.com literal in {rs_file}")
+            rs_file.write_text(new_prod + sep + test_part, encoding="utf-8")
+            log(f"sanitized Aptabase endpoint URLs in {rs_file.relative_to(src)}")
 
     # 3. Tighten safe defaults in src/settings/model.rs (tolerant of upstream refactoring)
     settings_model = src / "src" / "settings" / "model.rs"
