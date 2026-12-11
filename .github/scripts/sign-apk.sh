@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Strip any build-time placeholder signature, page-align (4-byte), sign with v1+v2+v3,
-# and strictly enforce single-signer SHA-256 fingerprint + manifest package allowlist.
+# Strip any build-time placeholder signature, page-align (16 KiB on build-tools 35+, 4-byte zipalign),
+# sign with v1+v2+v3, and strictly enforce single-signer SHA-256 fingerprint + manifest package allowlist.
 #
 # Usage:
 #   sign-apk.sh <input.apk> <output.apk> <keystore-file> [--expected-sha256 <64hex>] [--expected-package <allowlist>]
@@ -97,8 +97,13 @@ with zipfile.ZipFile(src_apk, "r") as zin, zipfile.ZipFile(dst_apk, "w") as zout
         zout.writestr(cloned, data)
 PY
 
-"${BUILD_TOOLS}/zipalign" -f -p 4 "${TMP_DIR}/stripped.apk" "${TMP_DIR}/aligned.apk"
-"${BUILD_TOOLS}/zipalign" -c 4 "${TMP_DIR}/aligned.apk"
+if "${BUILD_TOOLS}/zipalign" 2>&1 | grep -q -- '-P <pagesize_kb>'; then
+  "${BUILD_TOOLS}/zipalign" -f -P 16 4 "${TMP_DIR}/stripped.apk" "${TMP_DIR}/aligned.apk"
+  "${BUILD_TOOLS}/zipalign" -c -P 16 4 "${TMP_DIR}/aligned.apk"
+else
+  "${BUILD_TOOLS}/zipalign" -f -p 4 "${TMP_DIR}/stripped.apk" "${TMP_DIR}/aligned.apk"
+  "${BUILD_TOOLS}/zipalign" -c 4 "${TMP_DIR}/aligned.apk"
+fi
 
 mkdir -p "$(dirname "${OUT_APK}")"
 "${BUILD_TOOLS}/apksigner" sign \

@@ -10,6 +10,11 @@ on:
         required: false
         type: string
         default: ''
+      expected_sha:
+        description: '可选：强制校验上游 40 位 Commit SHA'
+        required: false
+        type: string
+        default: ''
       force:
         description: '强制重新编译 (跳过已发布检查)'
         required: false
@@ -45,6 +50,7 @@ jobs:
           APP_ID: oxideterm
           UPSTREAM_REPO: AnalyseDeCircuit/oxideterm
           INPUT_TAG: ${{ inputs.tag }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
           FORCE: ${{ inputs.force || false }}
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -80,6 +86,17 @@ jobs:
           if ! [[ "$UPSTREAM_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::无法把 ${UPSTREAM_TAG} 解析为 40 位固定提交 SHA"
             exit 1
+          fi
+
+          if [ -n "$EXPECTED_SHA" ]; then
+            if ! [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::expected_sha 必须是 40 位小写十六进制 Commit SHA"
+              exit 1
+            fi
+            if [ "$UPSTREAM_SHA" != "$EXPECTED_SHA" ]; then
+              echo "::error::上游 ${UPSTREAM_TAG} 提交 SHA 不匹配: 预期 ${EXPECTED_SHA}，实际 ${UPSTREAM_SHA}"
+              exit 1
+            fi
           fi
 
           RELEASE_TAG="${APP_ID}-${UPSTREAM_TAG}"
@@ -160,6 +177,7 @@ jobs:
             arch: x64
             runner: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
+            rustup_sha: b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
             appimage_arch: x86_64
             appimage_sha: ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
             runtime_sha: 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
@@ -167,6 +185,7 @@ jobs:
             arch: arm64
             runner: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
+            rustup_sha: 9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282
             appimage_arch: aarch64
             appimage_sha: f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158
             runtime_sha: 00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444
@@ -179,6 +198,22 @@ jobs:
           path: app-src
           persist-credentials: false
 
+      - name: Checkout hardening scripts from auto-builds
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          path: auto-builds
+          persist-credentials: false
+
+      - name: Apply zero-drift security hardening, strip prebuilt ELF agents, and audit Cargo.lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$PWD/app-src"
+          python3 auto-builds/.github/scripts/harden-ssh-clients.py prepare \
+            --target oxideterm --src app-src
+          git -C app-src diff --exit-code Cargo.toml Cargo.lock
+
       - name: Install Linux build and packaging dependencies
         working-directory: ./app-src
         shell: bash
@@ -188,16 +223,22 @@ jobs:
           set -euo pipefail
           bash scripts/ci/install-linux-deps.sh
 
-      - name: Bootstrap rustup and install pinned Rust toolchain
+      - name: Bootstrap SHA-256-verified rustup 1.29.3 and install pinned Rust toolchain
         working-directory: ./app-src
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
+          RUSTUP_SHA: ${{ matrix.rustup_sha }}
         run: |
           set -euo pipefail
           if ! command -v rustup >/dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 -sSf --retry 3 --retry-delay 5 https://sh.rustup.rs \
-              | sh -s -- -y --default-toolchain none --profile minimal
+            RUSTUP_URL="https://static.rust-lang.org/rustup/archive/1.29.3/${TARGET}/rustup-init"
+            curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 5 \
+              -o /tmp/rustup-init "$RUSTUP_URL"
+            echo "${RUSTUP_SHA}  /tmp/rustup-init" | sha256sum --check --strict
+            chmod 755 /tmp/rustup-init
+            /tmp/rustup-init -y --default-toolchain none --profile minimal --no-modify-path
+            rm -f /tmp/rustup-init
             export PATH="${HOME}/.cargo/bin:${PATH}"
             echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
           fi
@@ -210,6 +251,8 @@ jobs:
           rustup target add "$TARGET"
           rustc --version
           cargo --version
+          python3 ../auto-builds/.github/scripts/harden-ssh-clients.py rust-env \
+            --src "$PWD" --target-os linux --github-env "$GITHUB_ENV"
 
       - name: Install SHA-256-verified appimagetool 1.9.1 and type2-runtime 20251108
         shell: bash
@@ -278,6 +321,8 @@ jobs:
             test -s "dist/${name}"
             cp "dist/${name}" "${OUT}/${name}"
           done
+          python3 ../auto-builds/.github/scripts/harden-ssh-clients.py verify-artifact \
+            --target oxideterm "$OUT" "target/${TARGET}/release/oxideterm-native"
           ls -la "$OUT"
 
       - name: Upload Linux release artifacts
@@ -313,6 +358,22 @@ jobs:
           path: app-src
           persist-credentials: false
 
+      - name: Checkout hardening scripts from auto-builds
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          path: auto-builds
+          persist-credentials: false
+
+      - name: Apply zero-drift security hardening, strip prebuilt ELF agents, and audit Cargo.lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY_BIN=$(command -v python3 || command -v python)
+          "$PY_BIN" auto-builds/.github/scripts/harden-ssh-clients.py prepare \
+            --target oxideterm --src app-src
+          git -C app-src diff --exit-code Cargo.toml Cargo.lock
+
       - name: Install pinned Rust toolchain from upstream rust-toolchain.toml
         working-directory: ./app-src
         shell: bash
@@ -329,6 +390,9 @@ jobs:
           rustup target add "$TARGET"
           rustc --version
           cargo --version
+          PY_BIN=$(command -v python3 || command -v python)
+          "$PY_BIN" ../auto-builds/.github/scripts/harden-ssh-clients.py rust-env \
+            --src "$PWD" --target-os windows --github-env "$GITHUB_ENV"
 
       - name: Install NSIS 3.13 with hardcoded SHA-256 verification and check Python/7-Zip
         shell: pwsh
@@ -420,6 +484,8 @@ jobs:
             }
             Copy-Item $src (Join-Path $outDir $name)
           }
+          python ..\auto-builds\.github\scripts\harden-ssh-clients.py verify-artifact --target oxideterm $outDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-ChildItem $outDir
 
       - name: Upload Windows release artifacts
@@ -453,6 +519,13 @@ jobs:
           repository: AnalyseDeCircuit/oxideterm
           ref: ${{ needs.check-version.outputs.upstream_sha }}
           path: app-src
+          persist-credentials: false
+
+      - name: Checkout hardening scripts from auto-builds
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          path: auto-builds
           persist-credentials: false
 
       - name: Select macOS release SDK (>= 26.0) and Python >= 3.12
@@ -508,6 +581,9 @@ jobs:
           fi
           "$PYTHON_BIN" --version
           echo "PYTHON_BIN=${PYTHON_BIN}" >> "$GITHUB_ENV"
+          "$PYTHON_BIN" auto-builds/.github/scripts/harden-ssh-clients.py prepare \
+            --target oxideterm --src app-src
+          git -C app-src diff --exit-code Cargo.toml Cargo.lock
 
       - name: Install pinned Rust toolchain from upstream rust-toolchain.toml
         working-directory: ./app-src
@@ -525,6 +601,8 @@ jobs:
           rustup target add "$TARGET"
           rustc --version
           cargo --version
+          "$PYTHON_BIN" ../auto-builds/.github/scripts/harden-ssh-clients.py rust-env \
+            --src "$PWD" --target-os macos --github-env "$GITHUB_ENV"
 
       - name: Build, ad-hoc sign, verify, and collect macOS release artifacts
         working-directory: ./app-src
@@ -564,6 +642,8 @@ jobs:
             test -s "dist/${name}"
             cp "dist/${name}" "${OUT}/${name}"
           done
+          "$PYTHON_BIN" ../auto-builds/.github/scripts/harden-ssh-clients.py verify-artifact \
+            --target oxideterm "$OUT"
           ls -la "$OUT"
 
       - name: Upload macOS release artifacts
@@ -672,9 +752,13 @@ jobs:
           prerelease: false
           fail_on_unmatched_files: true
           body: |
-            Automated build of [AnalyseDeCircuit/oxideterm ${{ needs.check-version.outputs.upstream_tag }}](https://github.com/AnalyseDeCircuit/oxideterm/releases/tag/${{ needs.check-version.outputs.upstream_tag }}).
+            Automated hardened build of [AnalyseDeCircuit/oxideterm ${{ needs.check-version.outputs.upstream_tag }}](https://github.com/AnalyseDeCircuit/oxideterm/releases/tag/${{ needs.check-version.outputs.upstream_tag }}).
 
             Upstream commit: `${{ needs.check-version.outputs.upstream_sha }}`
+            Zero-drift hardening applied via [`.github/scripts/harden-ssh-clients.py`](https://github.com/${{ github.repository }}/blob/${{ github.sha }}/.github/scripts/harden-ssh-clients.py):
+            - Git-committed prebuilt `oxideterm-agent-*-linux-musl` ELF binaries purged before compilation; unverified `current_dir()` remote-agent fallback removed.
+            - Upstream online auto-updater endpoints (GitHub / AtomGit) and updater public key stripped so hardened builds never phone home or overwrite themselves.
+            - `Cargo.lock` external source allowlist + 40-char SHA gate, SHA-256-verified `rustup-init` & `appimagetool`, path-prefix remapping (`--remap-path-prefix`), `-fstack-protector-strong`, and Windows Control Flow Guard (`-C control-flow-guard=checks`) enforced.
             Platforms: Linux x64/arm64 (AppImage, deb, rpm, portable tar.gz; Debian 11 glibc 2.31 baseline), Windows x64/arm64 (NSIS installer + portable zip, unsigned), macOS arm64/x64 (dmg, app.zip, app.tar.gz, portable tar.gz; ad-hoc signed, not notarized).
             SHA-256 checksums are included in `SHA256SUMS`; GitHub build provenance is attached to the artifacts.
           files: artifacts/**/*

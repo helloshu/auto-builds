@@ -295,14 +295,14 @@ jobs:
           path: shell-rs
           persist-credentials: false
 
-      - name: Checkout security patches and scripts from auto-builds
+      - name: Checkout hardening scripts from auto-builds
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
           path: auto-builds
           persist-credentials: false
 
-      - name: Verify and apply security hardening patches
+      - name: Apply Option B zero-drift hardening (whole-file SDK stubs, zero UI patches)
         shell: bash
         env:
           UPSTREAM_TAG: ${{ needs.check-version.outputs.upstream_tag }}
@@ -315,12 +315,9 @@ jobs:
             exit 1
           fi
 
-          bash auto-builds/.github/scripts/apply-public-patches.sh \
-            auto-builds/patches/shellrs-android app-src "$UPSTREAM_TAG"
+          python3 auto-builds/.github/scripts/harden-ssh-clients.py prepare \
+            --target shellrs-android --src app-src --core-src shell-rs
           git -C app-src diff --exit-code gradle/libs.versions.toml
-
-          bash auto-builds/.github/scripts/apply-public-patches.sh \
-            auto-builds/patches/shellrs-android/core shell-rs "$UPSTREAM_TAG"
           git -C shell-rs diff --exit-code Cargo.toml Cargo.lock
 
       - name: Setup Java 21
@@ -367,16 +364,8 @@ jobs:
           rustc --version
           cargo --version
           cargo install cargo-ndk --locked --version 4.1.2
-
-      - name: Run Rust core security hardening unit tests
-        working-directory: ./shell-rs
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo test --locked -p shellrs-assistant --lib reqwest_transport_rejects_remote_plaintext_http
-          cargo test --locked -p shellrs-ssh --lib download_refuses_filepart_symlink_overwrite
-          cargo test --locked -p shellrs-sync --lib a_bucket_is_reached_by_its_host_or_its_path
-          cargo test --locked -p shellrs-sync --lib an_address_is_a_folder_and_paths_stay_in_it
+          python3 ../auto-builds/.github/scripts/harden-ssh-clients.py rust-env \
+            --src "$PWD" --target-os android --github-env "$GITHUB_ENV"
 
       - name: Build hardened Rust mobile core (arm64-v8a + x86_64)
         working-directory: ./app-src
@@ -416,22 +405,14 @@ jobs:
             exit 1
           fi
 
-          # Pre-fetch Gradle wrapper distribution with retries to avoid transient 502/504 errors
-          DIST_URL=$(grep -E '^distributionUrl=' gradle/wrapper/gradle-wrapper.properties | cut -d'=' -f2- | sed 's/\\:/:/g' | tr -d '\r')
-          DIST_FILE=$(basename "$DIST_URL")
-          curl -fL --retry 8 --retry-all-errors --retry-delay 5 --connect-timeout 30 --max-time 300 \
-            "$DIST_URL" -o "/tmp/${DIST_FILE}" \
-            || curl -fL --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 30 --max-time 300 \
-              "https://downloads.gradle.org/distributions/${DIST_FILE}" -o "/tmp/${DIST_FILE}" \
-            || curl -fL --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 30 --max-time 300 \
-              "https://mirrors.cloud.tencent.com/gradle/${DIST_FILE}" -o "/tmp/${DIST_FILE}"
-          unzip -tq "/tmp/${DIST_FILE}" >/dev/null
-          sed -i \
-            -e "s|^distributionUrl=.*|distributionUrl=file\\\\:///tmp/${DIST_FILE}|" \
-            -e "s|^validateDistributionUrl=.*|validateDistributionUrl=false|" \
-            gradle/wrapper/gradle-wrapper.properties
+          # Install official SHA-256-verified Gradle CLI directly (never execute upstream gradlew / gradle-wrapper.jar)
+          python3 ../auto-builds/.github/scripts/harden-ssh-clients.py install-gradle \
+            --src "$PWD" \
+            --dest "$RUNNER_TEMP/verified-gradle" \
+            --bin-out "$RUNNER_TEMP/gradle-bin.txt"
+          GRADLE_BIN=$(cat "$RUNNER_TEMP/gradle-bin.txt")
+          test -x "$GRADLE_BIN"
 
-          chmod +x gradlew
           run_gradle() {
             local attempt extra_args=()
             for attempt in 1 2 3 4; do
@@ -439,7 +420,7 @@ jobs:
               if [ "$attempt" -gt 1 ]; then
                 extra_args+=(--refresh-dependencies)
               fi
-              if ./gradlew --no-daemon --no-scan --stacktrace \
+              if "$GRADLE_BIN" --no-daemon --no-scan --stacktrace \
                 -Dorg.gradle.internal.http.connectionTimeout=60000 \
                 -Dorg.gradle.internal.http.socketTimeout=60000 \
                 "${extra_args[@]}" "$@"; then
@@ -454,11 +435,7 @@ jobs:
             done
           }
 
-          run_gradle :app:testPlayDebugUnitTest \
-            --tests com.shellrs.android.ads.AdsModelTest \
-            --tests com.shellrs.android.assistant.AssistantProvidersTest
-
-          run_gradle :app:assemblePlayRelease
+          run_gradle :app:assemblePlayRelease -Pshellrs.noAds=true
           git diff --exit-code gradle/libs.versions.toml
 
           # Must ONLY produce unsigned APK (play flavor: no self-updater, no AdMob/UMP SDK)
@@ -470,32 +447,12 @@ jobs:
           test -s "$APK"
 
           # Verify APK is strictly unsigned, ships both ABIs, and contains no AdMob/UMP/self-updater artifacts
-          python3 - "$APK" <<'PY'
-          import fnmatch
-          import sys
-          import zipfile
-
-          apk = sys.argv[1]
-          sig_patterns = ("META-INF/*.SF", "META-INF/*.RSA", "META-INF/*.DSA", "META-INF/*.EC", "META-INF/SIG-*")
-          with zipfile.ZipFile(apk, "r") as zf:
-              names = zf.namelist()
-              sigs = [n for n in names if any(fnmatch.fnmatchcase(n.upper(), p) for p in sig_patterns)]
-              if sigs:
-                  raise SystemExit(f"Expected unsigned APK, found signature entries: {sigs}")
-              for required in ("lib/arm64-v8a/libshellrs_mobile.so", "lib/x86_64/libshellrs_mobile.so"):
-                  if required not in names:
-                      raise SystemExit(f"Missing required native library: {required}")
-              for dex in [n for n in names if n.startswith("classes") and n.endswith(".dex")]:
-                  raw = zf.read(dex)
-                  for forbidden in (b"com/google/android/gms/ads", b"com/google/android/ump", b"DirectUpdates"):
-                      if forbidden in raw:
-                          raise SystemExit(f"Forbidden class reference {forbidden!r} found in {dex}")
-          print("[verify] unsigned APK checked: 0 signatures, arm64-v8a+x86_64 present, 0 AdMob/UMP/DirectUpdates classes")
-          PY
+          python3 ../auto-builds/.github/scripts/harden-ssh-clients.py verify-artifact \
+            --target shellrs-android "$APK"
 
           BUILD_TOOLS=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
           MANIFEST_DUMP=$("$BUILD_TOOLS/aapt2" dump xmltree --file AndroidManifest.xml "$APK")
-          for forbidden in 'com.google.android.gms.ads' 'MobileAdsInitProvider' 'REQUEST_INSTALL_PACKAGES' 'UpdateFileProvider'; do
+          for forbidden in 'com.google.android.gms.ads' 'MobileAdsInitProvider' 'AdActivity' 'REQUEST_INSTALL_PACKAGES' 'UpdateFileProvider'; do
             if printf '%s\n' "$MANIFEST_DUMP" | grep -qF "$forbidden"; then
               echo "::error::AndroidManifest.xml 中不应包含 ${forbidden}"
               exit 1
@@ -556,6 +513,7 @@ jobs:
           KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_CERT_SHA256: ${{ secrets.ANDROID_CERT_SHA256 }}
           UPSTREAM_TAG: ${{ needs.check-version.outputs.upstream_tag }}
         run: |
           set -euo pipefail
@@ -569,13 +527,18 @@ jobs:
 
           mkdir -p release-assets
           OUTPUT="release-assets/ShellRS-${VERSION}-android.apk"
+          EXTRA_SIGN_ARGS=(--expected-package "com.shellrs.android")
+          if [ -n "${ANDROID_CERT_SHA256:-}" ]; then
+            EXTRA_SIGN_ARGS+=(--expected-sha256 "$ANDROID_CERT_SHA256")
+          fi
           bash auto-builds/.github/scripts/sign-apk.sh \
             "$INPUT" \
             "$OUTPUT" \
             "$SIGNING_DIR/release.jks" \
-            --expected-package "com.shellrs.android"
+            "${EXTRA_SIGN_ARGS[@]}"
 
           BUILD_TOOLS=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+          "$BUILD_TOOLS/zipalign" -c -P 16 4 "$OUTPUT"
           "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$OUTPUT"
           test -s "$OUTPUT"
 
@@ -669,11 +632,10 @@ jobs:
             Automated hardened Android build (`play` flavor, arm64-v8a + x86_64) of [since2006/shellrs-android ${{ needs.check-version.outputs.upstream_tag }}](https://github.com/since2006/shellrs-android/releases/tag/${{ needs.check-version.outputs.upstream_tag }}).
 
             Upstream commit: `${{ needs.check-version.outputs.upstream_sha }}`
-            Hardening applied from [`patches/shellrs-android/`](https://github.com/${{ github.repository }}/tree/${{ github.sha }}/patches/shellrs-android):
-            - Built from the `play` flavor (no self-updater, no `REQUEST_INSTALL_PACKAGES` permission, no `dl.shellrs.com` network fetches).
-            - Google AdMob (`play-services-ads`) and UMP consent (`user-messaging-platform`) SDKs stripped completely.
-            - AI Assistant command approval defaulted to `Ask`.
-            - Rust core (`shellrs-mobile`) hardened with HTTPS-only WebDAV/S3 sync & remote AI endpoints plus SFTP symlink/`O_NOFOLLOW` `.filepart` protection.
+            Zero-drift Option B hardening applied via [`.github/scripts/harden-ssh-clients.py`](https://github.com/${{ github.repository }}/blob/${{ github.sha }}/.github/scripts/harden-ssh-clients.py):
+            - Built from the `play` flavor with official SHA-256-verified Gradle CLI (never executing upstream `gradlew` / `gradle-wrapper.jar`; no self-updater or `REQUEST_INSTALL_PACKAGES`).
+            - Closed-source Google AdMob (`play-services-ads`) and UMP consent (`user-messaging-platform`) SDKs completely stripped via whole-file no-op stubs without patching business UI code, verified absent from DEX and `AndroidManifest.xml`.
+            - AI Assistant command approval defaulted to `Ask`; Rust core (`shellrs-mobile`) built with `--remap-path-prefix`, `-fstack-protector-strong`, and 16 KiB ELF + `zipalign -P 16` page alignment.
             - Signed in an isolated signing job with this repository's persistent Android release certificate; SHA-256 checksums are included in `SHA256SUMS` and GitHub build provenance is attached.
           files: artifacts/**/*
         env:

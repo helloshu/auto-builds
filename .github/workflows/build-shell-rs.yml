@@ -13,6 +13,11 @@ on:
         description: '可选：强制校验上游 40 位 Commit SHA'
         required: false
         default: ''
+      force:
+        description: '即使对应 Release 已存在也强制重新编译'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -44,6 +49,7 @@ jobs:
           UPSTREAM_REPO: since2006/shell-rs
           INPUT_TAG: ${{ inputs.upstream_tag }}
           EXPECTED_SHA: ${{ inputs.expected_sha }}
+          FORCE_BUILD: ${{ inputs.force }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -105,7 +111,7 @@ jobs:
             echo "release_tag=$RELEASE_TAG"
           } >> "$GITHUB_OUTPUT"
 
-          if [ -n "$INPUT_TAG" ]; then
+          if [ -n "$INPUT_TAG" ] || [ "$FORCE_BUILD" = "true" ]; then
             echo "has_new_version=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -174,21 +180,19 @@ jobs:
           path: app-src
           persist-credentials: false
 
-      - name: Checkout security patches from auto-builds
+      - name: Checkout hardening scripts from auto-builds
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
           path: auto-builds
           persist-credentials: false
 
-      - name: Verify and apply security hardening patches
+      - name: Apply zero-drift privacy hardening and audit Cargo.lock
         shell: bash
-        env:
-          UPSTREAM_TAG: ${{ needs.check-version.outputs.upstream_tag }}
         run: |
           set -euo pipefail
-          bash auto-builds/.github/scripts/apply-public-patches.sh \
-            auto-builds/patches/shell-rs app-src "$UPSTREAM_TAG"
+          python3 auto-builds/.github/scripts/harden-ssh-clients.py prepare \
+            --target shell-rs --src app-src
           git -C app-src diff --exit-code Cargo.toml Cargo.lock
 
       - name: Install Linux build and packaging dependencies
@@ -208,29 +212,10 @@ jobs:
           rustup toolchain install
           rustc --version
           cargo --version
+          python3 ../auto-builds/.github/scripts/harden-ssh-clients.py rust-env \
+            --src "$PWD" --target-os linux --github-env "$GITHUB_ENV"
 
-      - name: Run security hardening unit tests
-        working-directory: ./app-src
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ -f crates/shellrs-assistant/Cargo.toml ]; then
-            cargo test --locked -p shellrs-assistant --lib reqwest_transport_rejects_remote_plaintext_http
-          fi
-          cargo test --locked -p shellrs-ssh --lib download_refuses_filepart_symlink_overwrite
-          cargo test --locked -p shellrs-sync --lib a_bucket_is_reached_by_its_host_or_its_path
-          cargo test --locked -p shellrs-sync --lib an_address_is_a_folder_and_paths_stay_in_it
-          cargo test --locked -p shellrs --lib the_region_comes_from_the_app_key
-          cargo test --locked -p shellrs --lib each_channel_has_a_manifest_of_its_own
-          cargo test --locked -p shellrs --lib http_feed_is_disabled_and_never_contacts_a_server
-          if [ -f src/promotion/source.rs ]; then
-            cargo test --locked -p shellrs --lib promotions_are_disabled_in_hardened_builds
-          fi
-          cargo test --locked -p shellrs --lib automatic_updates_are_on_unless_the_file_says_otherwise
-          cargo test --locked -p shellrs --lib usage_statistics_are_sent_unless_the_file_says_otherwise
-          cargo test --locked -p shellrs --lib terminal_output_is_kept_unless_turned_off
-
-      - name: Build hardened shellrs binary (no telemetry/updater channel)
+      - name: Build hardened shellrs binary (no telemetry/promotions/updater channel)
         working-directory: ./app-src
         shell: bash
         env:
@@ -238,10 +223,12 @@ jobs:
         run: |
           set -euo pipefail
           export SHELLRS_BUILD_DATE=$(date -u +%Y-%m-%d)
-          unset SHELLRS_UPDATE_CHANNEL
+          unset SHELLRS_UPDATE_CHANNEL SHELLRS_ANALYTICS_DEBUG
           cargo build --release --locked --bin shellrs
           test -x target/release/shellrs
           git diff --exit-code Cargo.toml Cargo.lock
+          python3 ../auto-builds/.github/scripts/harden-ssh-clients.py verify-artifact \
+            --target shell-rs target/release/shellrs
 
       - name: Package Linux tar.gz, deb, rpm, and SHA-256-verified AppImage
         working-directory: ./app-src
@@ -382,21 +369,20 @@ jobs:
           path: app-src
           persist-credentials: false
 
-      - name: Checkout security patches from auto-builds
+      - name: Checkout hardening scripts from auto-builds
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
           path: auto-builds
           persist-credentials: false
 
-      - name: Verify and apply security hardening patches
+      - name: Apply zero-drift privacy hardening and audit Cargo.lock
         shell: bash
-        env:
-          UPSTREAM_TAG: ${{ needs.check-version.outputs.upstream_tag }}
         run: |
           set -euo pipefail
-          bash auto-builds/.github/scripts/apply-public-patches.sh \
-            auto-builds/patches/shell-rs app-src "$UPSTREAM_TAG"
+          PY_BIN=$(command -v python3 || command -v python)
+          "$PY_BIN" auto-builds/.github/scripts/harden-ssh-clients.py prepare \
+            --target shell-rs --src app-src
           git -C app-src diff --exit-code Cargo.toml Cargo.lock
 
       - name: Install pinned Rust toolchain from upstream rust-toolchain.toml
@@ -407,6 +393,9 @@ jobs:
           rustup toolchain install
           rustc --version
           cargo --version
+          PY_BIN=$(command -v python3 || command -v python)
+          "$PY_BIN" ../auto-builds/.github/scripts/harden-ssh-clients.py rust-env \
+            --src "$PWD" --target-os windows --preserve-crt-static --github-env "$GITHUB_ENV"
 
       - name: Install NASM 2.16.03 with hardcoded SHA-256 verification
         shell: pwsh
@@ -428,7 +417,7 @@ jobs:
           }
           $nasmDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Build hardened Windows binaries (no telemetry/updater channel)
+      - name: Build hardened Windows binaries (no telemetry/promotions/updater channel)
         working-directory: ./app-src
         shell: bash
         env:
@@ -436,11 +425,14 @@ jobs:
         run: |
           set -euo pipefail
           export SHELLRS_BUILD_DATE=$(date -u +%Y-%m-%d)
-          unset SHELLRS_UPDATE_CHANNEL
+          unset SHELLRS_UPDATE_CHANNEL SHELLRS_ANALYTICS_DEBUG
           cargo build --release --locked --bins
           test -f target/release/shellrs.exe
           test -f target/release/shellrs-cli.exe
           git diff --exit-code Cargo.toml Cargo.lock
+          PY_BIN=$(command -v python3 || command -v python)
+          "$PY_BIN" ../auto-builds/.github/scripts/harden-ssh-clients.py verify-artifact \
+            --target shell-rs target/release/shellrs.exe target/release/shellrs-cli.exe
 
       - name: Stage pinned ConPTY runtime when required by upstream
         working-directory: ./app-src
@@ -534,21 +526,19 @@ jobs:
           path: app-src
           persist-credentials: false
 
-      - name: Checkout security patches from auto-builds
+      - name: Checkout hardening scripts from auto-builds
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
           path: auto-builds
           persist-credentials: false
 
-      - name: Verify and apply security hardening patches
+      - name: Apply zero-drift privacy hardening and audit Cargo.lock
         shell: bash
-        env:
-          UPSTREAM_TAG: ${{ needs.check-version.outputs.upstream_tag }}
         run: |
           set -euo pipefail
-          bash auto-builds/.github/scripts/apply-public-patches.sh \
-            auto-builds/patches/shell-rs app-src "$UPSTREAM_TAG"
+          python3 auto-builds/.github/scripts/harden-ssh-clients.py prepare \
+            --target shell-rs --src app-src
           git -C app-src diff --exit-code Cargo.toml Cargo.lock
 
       - name: Install pinned Rust toolchain and macOS target
@@ -561,6 +551,8 @@ jobs:
           rustup toolchain install
           rustup target add "${ARCH}-apple-darwin"
           rustc --version
+          python3 ../auto-builds/.github/scripts/harden-ssh-clients.py rust-env \
+            --src "$PWD" --target-os macos --github-env "$GITHUB_ENV"
 
       - name: Build hardened macOS app, ad-hoc sign, and package dmg + app.zip
         working-directory: ./app-src
@@ -573,10 +565,12 @@ jobs:
           set -euo pipefail
           VERSION="${UPSTREAM_TAG#v}"
           export SHELLRS_BUILD_DATE=$(date -u +%Y-%m-%d)
-          unset SHELLRS_UPDATE_CHANNEL
+          unset SHELLRS_UPDATE_CHANNEL SHELLRS_ANALYTICS_DEBUG
 
           cargo build --release --locked --bin shellrs --target "${ARCH}-apple-darwin"
           git diff --exit-code Cargo.toml Cargo.lock
+          python3 ../auto-builds/.github/scripts/harden-ssh-clients.py verify-artifact \
+            --target shell-rs "target/${ARCH}-apple-darwin/release/shellrs"
 
           lipo "target/${ARCH}-apple-darwin/release/shellrs" -verify_arch "${ARCH/aarch64/arm64}"
 
@@ -703,7 +697,10 @@ jobs:
             Automated hardened build of [since2006/shell-rs ${{ needs.check-version.outputs.upstream_tag }}](https://github.com/since2006/shell-rs/releases/tag/${{ needs.check-version.outputs.upstream_tag }}).
 
             Upstream commit: `${{ needs.check-version.outputs.upstream_sha }}`
-            Hardening applied from [`patches/shell-rs/`](https://github.com/${{ github.repository }}/tree/${{ github.sha }}/patches/shell-rs) (telemetry, start-page promotions & online updater removed, SFTP symlink/filepart hardening, HTTPS-only WebDAV/S3 sync & remote AI endpoints, AI command approval defaulted to `Ask`, external CLI disabled, `keep_output` defaulted off).
+            Zero-drift hardening applied via [`.github/scripts/harden-ssh-clients.py`](https://github.com/${{ github.repository }}/blob/${{ github.sha }}/.github/scripts/harden-ssh-clients.py):
+            - Telemetry (`Aptabase`), start-page promotions (`promotions.json`), and online auto-updater disabled and verified absent from binary byte streams.
+            - Default AI command approval tightened to `Ask`, `keep_output` defaulted off, `Cargo.lock` & zero-prebuilt-binary supply-chain gates enforced.
+            - Path-prefix remapping (`--remap-path-prefix`), C dependency stack protection (`-fstack-protector-strong`), and Windows Control Flow Guard (`-C control-flow-guard=checks`) enabled.
             SHA-256 checksums are included in `SHA256SUMS`; GitHub build provenance is attached to the artifacts.
           files: artifacts/**/*
         env:
