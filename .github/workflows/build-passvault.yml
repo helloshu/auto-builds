@@ -262,22 +262,12 @@ jobs:
       - name: Build platform package
         if: steps.gate.outputs.run == 'true' && matrix.id != 'linux-packages'
         shell: bash
-        working-directory: ${{ runner.temp }}/work/src
         env:
           ROW_ID: ${{ matrix.id }}
           GRADLE_TASK: ${{ matrix.tasks }}
-          EXTRA_GRADLE_ARGS: ${{ startsWith(matrix.id, 'linux') && '-x createReleaseAotArchive -x prepareBundledAppResources' || '' }}
-          GRADLE_JVMARGS: ${{ matrix.id == 'android' && '-Dorg.gradle.jvmargs=-Xmx8g --max-workers=4' || '--max-workers=4' }}
         run: |
-          case "$ROW_ID" in
-            linux-*) ./gradlew :desktopApp:prepareBundledAppResources ;;
-          esac
-          # shellcheck disable=SC2086
-          ./gradlew ${EXTRA_GRADLE_ARGS} "$GRADLE_TASK" \
-            -Pbuildkonfig.flavor=release \
-            -PversionRef=local \
-            --console=plain --stacktrace \
-            ${GRADLE_JVMARGS}
+          bash "$RUNNER_TEMP/kit/target/scripts/build-platform.sh" \
+            "$ROW_ID" "$RUNNER_TEMP/work/src" "$GRADLE_TASK"
 
       - name: Stage and encrypt platform outputs
         if: steps.gate.outputs.run == 'true'

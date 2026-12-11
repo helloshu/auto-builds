@@ -192,7 +192,30 @@ jobs:
           sdkmanager 'platforms;android-37.0' 'build-tools;37.0.0' || sdkmanager 'platforms;android-37' 'build-tools;37.0.0' || true
 
           chmod +x gradlew
-          ./gradlew :app:assembleRelease --no-daemon
+          run_gradle() {
+            local attempt extra_args=()
+            for attempt in 1 2 3 4; do
+              extra_args=()
+              if [ "$attempt" -gt 1 ]; then
+                rm -rf .gradle/configuration-cache
+                extra_args+=(--refresh-dependencies)
+              fi
+              if ./gradlew --no-daemon --no-scan --stacktrace \
+                -Dorg.gradle.internal.http.connectionTimeout=60000 \
+                -Dorg.gradle.internal.http.socketTimeout=60000 \
+                "${extra_args[@]}" "$@"; then
+                return 0
+              fi
+              if [ "$attempt" -eq 4 ]; then
+                echo "::error::Gradle 执行在连续 4 次尝试后仍失败: $*"
+                return 1
+              fi
+              echo "::warning::Gradle 执行第 ${attempt} 次失败（可能遇到 Maven Central / Plugin Portal 偶发 502/503/429），等待 $((attempt * 15))s 后刷新依赖重试..."
+              sleep $((attempt * 15))
+            done
+          }
+
+          run_gradle :app:assembleRelease
 
           APK=$(find app/build/outputs/apk/release -maxdepth 2 -type f -name '*.apk' | head -n 1)
           if [ -z "$APK" ] || [ ! -s "$APK" ]; then
