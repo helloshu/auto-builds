@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import http.client
 import json
 import os
 from pathlib import Path
@@ -99,11 +100,11 @@ class UrllibGitHubClient:
                     return resp.status, resp.read()
             except urllib.error.HTTPError as exc:
                 body = exc.read()
-                if method == "GET" and exc.code in (429, 500, 502, 503, 504) and attempt < len(delays):
+                if method == "GET" and exc.code in (408, 429, 500, 502, 503, 504) and attempt < len(delays):
                     time.sleep(delays[attempt])
                     continue
                 return exc.code, body
-            except urllib.error.URLError:
+            except (urllib.error.URLError, http.client.HTTPException, OSError):
                 if method == "GET" and attempt < len(delays):
                     time.sleep(delays[attempt])
                     continue

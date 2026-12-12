@@ -3,12 +3,14 @@
 
 from __future__ import annotations
 
+import http.client
 import importlib.util
 from pathlib import Path
 import re
 import sys
 from typing import Any
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT_PATH = REPO_ROOT / ".github/scripts/rerun-runner-shortage.py"
@@ -470,6 +472,39 @@ class RerunRunnerShortageTests(unittest.TestCase):
         decision = mod.evaluate_run(client, repo, superseded_run, max_attempts=3)
         self.assertFalse(decision.should_rerun)
         self.assertIn("superseded", decision.reason)
+
+    def test_urllib_client_retries_remote_disconnected_on_get(self) -> None:
+        client = mod.UrllibGitHubClient("test-token")
+        calls = 0
+
+        class FakeResp:
+            status = 200
+
+            def read(self) -> bytes:
+                return b'{"ok": true}'
+
+            def __enter__(self) -> FakeResp:
+                return self
+
+            def __exit__(self, exc_type, exc, tb) -> bool:
+                return False
+
+        def fake_urlopen(req, timeout=30):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise http.client.RemoteDisconnected("Remote end closed connection without response")
+            return FakeResp()
+
+        with (
+            mock.patch.object(mod.urllib.request, "urlopen", side_effect=fake_urlopen),
+            mock.patch.object(mod.time, "sleep") as mock_sleep,
+        ):
+            payload = client.get_json("repos/helloshu/auto-builds/actions/runs/1")
+
+        self.assertEqual(payload, {"ok": True})
+        self.assertEqual(calls, 2)
+        mock_sleep.assert_called_once_with(2.0)
 
 
 if __name__ == "__main__":

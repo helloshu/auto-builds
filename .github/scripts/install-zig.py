@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import os
 from pathlib import Path
 import random
@@ -132,7 +133,7 @@ def ensure_verified_archive(
             download_and_verify(url, cached, expected_sha256)
             print(f"[zig] verified SHA-256 ({expected_sha256[:16]}...) from {url}", flush=True)
             return cached
-        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, RuntimeError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError, OSError, RuntimeError) as exc:
             last_err = exc
             print(f"[zig] warning: source failed ({exc})", flush=True)
 

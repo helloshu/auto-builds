@@ -24,6 +24,7 @@ command -v "${PY_BIN}" >/dev/null 2>&1 || PY_BIN="python"
 import gzip
 import hashlib
 import hmac
+import http.client
 import json
 import os
 from pathlib import Path
@@ -32,8 +33,12 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.error
 import urllib.request
+
+TRANSIENT_HTTP_CODES = (408, 429, 500, 502, 503, 504)
+TRANSIENT_NET_ERRORS = (urllib.error.URLError, http.client.HTTPException, OSError)
 
 
 def derive_keys() -> tuple[str, bytes]:
@@ -185,6 +190,29 @@ def cmd_load_env(env_file_str: str, export_gh: bool) -> None:
                 fh.write(f"{k}={v}\n")
 
 
+def _urlopen_retry(url: str, headers: dict[str, str], method: str = "GET", retries: int = 4) -> bytes:
+    last_err: Exception | None = None
+    for attempt in range(retries):
+        req = urllib.request.Request(url, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as err:
+            last_err = err
+            if err.code in TRANSIENT_HTTP_CODES and attempt + 1 < retries:
+                err.close()
+                time.sleep(2 ** attempt)
+                continue
+            raise
+        except TRANSIENT_NET_ERRORS as err:
+            last_err = err
+            if attempt + 1 < retries:
+                time.sleep(2 ** attempt)
+                continue
+            raise
+    raise RuntimeError(f"Exhausted retries for {method} {url}: {last_err}")
+
+
 def cmd_purge_artifacts() -> None:
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
     repo = os.environ.get("GITHUB_REPOSITORY", "")
@@ -199,9 +227,7 @@ def cmd_purge_artifacts() -> None:
         "User-Agent": "auto-builds-transit-cleanup",
     }
     list_url = f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100"
-    req = urllib.request.Request(list_url, headers=headers)
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
+    payload = json.loads(_urlopen_retry(list_url, headers=headers, method="GET").decode("utf-8"))
     deleted = 0
     for art in payload.get("artifacts", []):
         name = art.get("name", "")
@@ -209,10 +235,9 @@ def cmd_purge_artifacts() -> None:
         if not name.startswith("transit-") or art.get("expired"):
             continue
         del_url = f"https://api.github.com/repos/{repo}/actions/artifacts/{art_id}"
-        del_req = urllib.request.Request(del_url, headers=headers, method="DELETE")
         try:
-            with urllib.request.urlopen(del_req, timeout=30):
-                deleted += 1
+            _urlopen_retry(del_url, headers=headers, method="DELETE")
+            deleted += 1
         except urllib.error.HTTPError as err:
             if err.code != 404:
                 print(f"[cleanup] WARN: could not delete artifact {art_id}: HTTP {err.code}", file=sys.stderr)

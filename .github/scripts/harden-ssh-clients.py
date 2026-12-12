@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import hashlib
+import http.client
 import os
 import re
 import shutil
@@ -597,7 +598,7 @@ def _http_get_bytes(url: str, *, retries: int = 4, timeout: int = 120) -> bytes:
             req = urllib.request.Request(url, headers={"User-Agent": "auto-builds-hardening/1.0"})
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return resp.read()
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
             last_err = exc
             if attempt < retries:
                 time.sleep(min(5 * attempt, 20))

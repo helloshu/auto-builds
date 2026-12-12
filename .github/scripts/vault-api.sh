@@ -15,6 +15,7 @@ command -v "${PY_BIN}" >/dev/null 2>&1 || PY_BIN="python"
 "${PY_BIN}" - "$@" <<'PY'
 import base64
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -29,6 +30,8 @@ import urllib.parse
 import urllib.request
 
 MAX_ASSET_BYTES = 2147483648  # 2 GiB GitHub Release single-asset limit
+TRANSIENT_HTTP_CODES = (408, 429, 500, 502, 503, 504)
+TRANSIENT_NET_ERRORS = (urllib.error.URLError, http.client.HTTPException, OSError)
 
 
 def mask(value: str) -> None:
@@ -56,7 +59,7 @@ def gh_request(
     data: bytes | dict | None = None,
     content_type: str = "application/json",
     allow_404: bool = False,
-    retries: int = 3,
+    retries: int = 4,
 ):
     headers = {
         "Accept": "application/vnd.github+json",
@@ -84,16 +87,29 @@ def gh_request(
         except urllib.error.HTTPError as err:
             if err.code == 404 and allow_404:
                 return None
-            last_err = err
-            if err.code in (429, 500, 502, 503, 504) and attempt + 1 < retries:
-                time.sleep(2 ** (attempt + 1))
-                continue
             detail = err.read().decode("utf-8", errors="replace")[:400]
+            last_err = err
+            if err.code in TRANSIENT_HTTP_CODES and attempt + 1 < retries:
+                delay = 2 ** (attempt + 1)
+                print(
+                    f"[vault] transient HTTP {err.code} on {method} (attempt {attempt + 1}/{retries}); retrying in {delay}s...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                time.sleep(delay)
+                continue
             raise RuntimeError(f"GitHub API {method} {url} failed with HTTP {err.code}: {detail}") from err
-        except urllib.error.URLError as err:
+        except TRANSIENT_NET_ERRORS as err:
             last_err = err
             if attempt + 1 < retries:
-                time.sleep(2 ** (attempt + 1))
+                delay = 2 ** (attempt + 1)
+                print(
+                    f"[vault] transient network error on {method} (attempt {attempt + 1}/{retries}): "
+                    f"{type(err).__name__}: {err}; retrying in {delay}s...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                time.sleep(delay)
                 continue
             raise RuntimeError(f"Network error calling {url}: {err}") from err
     raise RuntimeError(f"Exhausted retries for {url}: {last_err}")
@@ -107,26 +123,60 @@ def semver_tuple(ver: str) -> tuple[int, ...]:
     return tuple(int(p) for p in parts)
 
 
-def clone_vault(vault_repo: str, vault_token: str, dest: Path) -> None:
+def clone_vault(vault_repo: str, vault_token: str, dest: Path, retries: int = 3) -> None:
     mask(vault_repo)
-    if dest.exists():
-        shutil.rmtree(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     basic = base64.b64encode(f"x-access-token:{vault_token}".encode("utf-8")).decode("ascii")
     mask(basic)
-    subprocess.run(
-        [
-            "git",
-            "-c",
-            f"http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}",
-            "clone",
-            "-q",
-            "--depth=1",
-            f"https://github.com/{vault_repo}.git",
-            str(dest),
-        ],
-        check=True,
-    )
+    for attempt in range(retries):
+        if dest.exists():
+            shutil.rmtree(dest)
+        proc = subprocess.run(
+            [
+                "git",
+                "-c",
+                f"http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}",
+                "clone",
+                "-q",
+                "--depth=1",
+                f"https://github.com/{vault_repo}.git",
+                str(dest),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode == 0:
+            return
+        if attempt + 1 < retries:
+            delay = 2 ** (attempt + 1)
+            print(
+                f"[vault] git clone attempt {attempt + 1}/{retries} failed (rc={proc.returncode}); retrying in {delay}s...",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(delay)
+            continue
+        stderr_tail = (proc.stderr or "").strip()[-400:]
+        raise RuntimeError(f"Failed to clone vault repository (rc={proc.returncode}): {stderr_tail}")
+
+
+def git_ls_remote(args: list[str], retries: int = 3) -> str:
+    for attempt in range(retries):
+        proc = subprocess.run(["git", "ls-remote", *args], capture_output=True, text=True)
+        if proc.returncode == 0:
+            return proc.stdout
+        if attempt + 1 < retries:
+            delay = 2 ** (attempt + 1)
+            print(
+                f"[vault] git ls-remote attempt {attempt + 1}/{retries} failed (rc={proc.returncode}); retrying in {delay}s...",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(delay)
+            continue
+        stderr_tail = (proc.stderr or "").strip()[-400:]
+        raise RuntimeError(f"git ls-remote failed (rc={proc.returncode}): {stderr_tail}")
+    raise RuntimeError("Exhausted retries for git ls-remote")
 
 
 def peel_remote_ref(repo_url: str, ref_input: str) -> str:
@@ -137,9 +187,7 @@ def peel_remote_ref(repo_url: str, ref_input: str) -> str:
         if ref_input == "HEAD" or ref_input.startswith("refs/")
         else [f"refs/tags/{ref_input}^{{}}", f"refs/tags/{ref_input}", f"refs/heads/{ref_input}"]
     )
-    out = subprocess.check_output(
-        ["git", "ls-remote", repo_url, *queries], text=True
-    ).strip()
+    out = git_ls_remote([repo_url, *queries]).strip()
     if not out:
         raise RuntimeError(f"Unable to resolve upstream ref {ref_input!r}")
     lines = [ln.split() for ln in out.splitlines() if ln.strip()]
@@ -179,9 +227,7 @@ def resolve_upstream(cfg: dict[str, str], force_ref: str, public_token: str) -> 
             candidate_tag = t
 
     if not candidate_tag:
-        raw_tags = subprocess.check_output(
-            ["git", "ls-remote", "--tags", "--refs", repo_url], text=True
-        )
+        raw_tags = git_ls_remote(["--tags", "--refs", repo_url])
         matched = []
         for line in raw_tags.splitlines():
             parts = line.split()
@@ -520,32 +566,51 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def download_asset_text(vault_repo: str, vault_token: str, asset_id: int) -> str:
+def download_asset_text(vault_repo: str, vault_token: str, asset_id: int, retries: int = 4) -> str:
     class _NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, req, fp, code, msg, headers, newurl):
             return None
 
     opener = urllib.request.build_opener(_NoRedirect)
-    req = urllib.request.Request(
-        f"https://api.github.com/repos/{vault_repo}/releases/assets/{asset_id}",
-        headers={
-            "Accept": "application/octet-stream",
-            "Authorization": f"Bearer {vault_token}",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "auto-builds-vault-coordinator",
-        },
-        method="GET",
-    )
-    try:
-        with opener.open(req, timeout=120) as resp:
-            return resp.read().decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as err:
-        if err.code in (301, 302, 303, 307, 308):
-            loc = err.headers.get("Location")
-            if loc:
-                with urllib.request.urlopen(loc, timeout=120) as resp2:
-                    return resp2.read().decode("utf-8", errors="replace")
-        raise
+    url = f"https://api.github.com/repos/{vault_repo}/releases/assets/{asset_id}"
+    last_err: Exception | None = None
+    for attempt in range(retries):
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Accept": "application/octet-stream",
+                "Authorization": f"Bearer {vault_token}",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": "auto-builds-vault-coordinator",
+            },
+            method="GET",
+        )
+        try:
+            try:
+                with opener.open(req, timeout=120) as resp:
+                    return resp.read().decode("utf-8", errors="replace")
+            except urllib.error.HTTPError as err:
+                if err.code in (301, 302, 303, 307, 308):
+                    loc = err.headers.get("Location")
+                    err.close()
+                    if loc:
+                        with urllib.request.urlopen(loc, timeout=120) as resp2:
+                            return resp2.read().decode("utf-8", errors="replace")
+                raise
+        except urllib.error.HTTPError as err:
+            last_err = err
+            err.close()
+            if err.code in TRANSIENT_HTTP_CODES and attempt + 1 < retries:
+                time.sleep(2 ** (attempt + 1))
+                continue
+            raise
+        except TRANSIENT_NET_ERRORS as err:
+            last_err = err
+            if attempt + 1 < retries:
+                time.sleep(2 ** (attempt + 1))
+                continue
+            raise RuntimeError(f"Network error downloading asset {asset_id}: {err}") from err
+    raise RuntimeError(f"Exhausted retries downloading asset {asset_id}: {last_err}")
 
 
 def close_resolved_precheck_issues(
