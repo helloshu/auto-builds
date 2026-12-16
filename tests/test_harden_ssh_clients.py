@@ -301,11 +301,23 @@ fn fallback_agent_resource_dirs() -> Vec<PathBuf> {
                 encoding="utf-8",
             )
             (upd_dir / "channel.rs").write_text(
-                'pub const ATOMGIT_LATEST_RELEASE_API_URL: &str =\n    "https://api.atomgit.com/api/v5/repos/AnalyseDeCircuit/oxideterm/releases/latest";\n',
+                """\
+pub const STABLE_UPDATE_ENDPOINT: &str =
+    "https://github.com/AnalyseDeCircuit/oxideterm/releases/latest/download/latest.json";
+pub const ATOMGIT_RELEASE_DOWNLOAD_PREFIX: &str =
+    "https://atomgit.com/AnalyseDeCircuit/oxideterm/releases/download/";
+pub const ATOMGIT_LATEST_RELEASE_API_URL: &str =
+    "https://api.atomgit.com/api/v5/repos/AnalyseDeCircuit/oxideterm/releases/latest";
+""",
                 encoding="utf-8",
             )
             (upd_dir / "history.rs").write_text(
-                'pub const ATOMGIT_RELEASES_API_URL: &str =\n    "https://api.atomgit.com/api/v5/repos/AnalyseDeCircuit/oxideterm/releases";\n',
+                """\
+pub const GITHUB_RELEASES_API_URL: &str =
+    "https://api.github.com/repos/AnalyseDeCircuit/oxideterm/releases";
+pub const ATOMGIT_RELEASES_API_URL: &str =
+    "https://api.atomgit.com/api/v5/repos/AnalyseDeCircuit/oxideterm/releases";
+""",
                 encoding="utf-8",
             )
 
@@ -315,6 +327,14 @@ fn fallback_agent_resource_dirs() -> Vec<PathBuf> {
             self.assertNotIn("current_dir()", install_rs.read_text(encoding="utf-8"))
             self.assertIn("false", term_rs.read_text(encoding="utf-8"))
             self.assertNotIn("atomgit.com", (upd_dir / "channel.rs").read_text(encoding="utf-8"))
+            self.assertNotIn(
+                "AnalyseDeCircuit/oxideterm/releases",
+                (upd_dir / "channel.rs").read_text(encoding="utf-8"),
+            )
+            self.assertNotIn(
+                "AnalyseDeCircuit/oxideterm/releases",
+                (upd_dir / "history.rs").read_text(encoding="utf-8"),
+            )
 
     def test_install_verified_gradle_validates_host_sha256_and_zip_slip(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -375,14 +395,34 @@ fn fallback_agent_resource_dirs() -> Vec<PathBuf> {
             with self.assertRaises(mod.HardeningError):
                 mod.verify_shell_rs_artifact([dirty_bin])
 
-            # OxideTerm archive verification
-            tar_path = root / "OxideTerm_2.5.2_linux_x64_portable.tar.gz"
+            # OxideTerm archive verification: static Help & About repo links are
+            # allowed, while online updater / release-feed endpoints remain forbidden.
+            tar_path = root / "OxideTerm_2.5.3_linux_x64_portable.tar.gz"
             with tarfile.open(tar_path, "w:gz") as tf:
-                payload = b"\x7fELFclean-oxideterm"
+                payload = (
+                    b"\x7fELFclean-oxideterm\x00"
+                    b"https://github.com/AnalyseDeCircuit/oxideterm\x00"
+                    b"https://atomgit.com/AnalyseDeCircuit/oxideterm\x00"
+                )
                 info = tarfile.TarInfo("OxideTerm/oxideterm-native")
                 info.size = len(payload)
                 tf.addfile(info, io.BytesIO(payload))
             mod.verify_oxideterm_artifact([tar_path])
+
+            for leaked_url in (
+                b"https://atomgit.com/AnalyseDeCircuit/oxideterm/releases/download/",
+                b"https://github.com/AnalyseDeCircuit/oxideterm/releases/latest/download/latest.json",
+                b"https://api.atomgit.com/api/v5/repos/AnalyseDeCircuit/oxideterm/releases",
+                b"https://api.github.com/repos/AnalyseDeCircuit/oxideterm/releases",
+            ):
+                dirty_tar = root / "OxideTerm_dirty_portable.tar.gz"
+                with tarfile.open(dirty_tar, "w:gz") as tf:
+                    payload = b"\x7fELF" + leaked_url
+                    info = tarfile.TarInfo("OxideTerm/oxideterm-native")
+                    info.size = len(payload)
+                    tf.addfile(info, io.BytesIO(payload))
+                with self.assertRaises(mod.HardeningError):
+                    mod.verify_oxideterm_artifact([dirty_tar])
 
 
 if __name__ == "__main__":

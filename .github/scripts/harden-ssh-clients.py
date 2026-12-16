@@ -568,7 +568,11 @@ def prepare_oxideterm(src: Path) -> None:
             ctext, _ = _replace_rust_str_const(ctext, cname, "")
         # Strip non-test code lines check
         prod_ctext = ctext.split("#[cfg(test)]", 1)[0]
-        if "atomgit.com" in prod_ctext or "updater-beta" in prod_ctext:
+        if (
+            "atomgit.com" in prod_ctext
+            or "updater-beta" in prod_ctext
+            or "AnalyseDeCircuit/oxideterm/releases" in prod_ctext
+        ):
             raise HardeningError("Failed to sanitize updater endpoints in oxideterm-update/src/channel.rs")
         channel_rs.write_text(ctext, encoding="utf-8")
 
@@ -583,7 +587,7 @@ def prepare_oxideterm(src: Path) -> None:
         ):
             htext, _ = _replace_rust_str_const(htext, cname, "")
         prod_htext = htext.split("#[cfg(test)]", 1)[0]
-        if "atomgit.com" in prod_htext:
+        if "atomgit.com" in prod_htext or "AnalyseDeCircuit/oxideterm/releases" in prod_htext:
             raise HardeningError("Failed to sanitize release history URLs in oxideterm-update/src/history.rs")
         history_rs.write_text(htext, encoding="utf-8")
         log("sanitized upstream online updater endpoints and public key in oxideterm-update")
@@ -790,9 +794,14 @@ def verify_shellrs_android_artifact(paths: list[Path]) -> None:
 
 
 def verify_oxideterm_artifact(paths: list[Path]) -> None:
+    # Scope repo-host checks to online updater / release-feed paths so static
+    # Help & About repository links (github.com / atomgit.com project pages) do
+    # not trigger false positives.
     forbidden_binary = (
         b"api.atomgit.com",
-        b"atomgit.com/AnalyseDeCircuit",
+        b"atomgit.com/AnalyseDeCircuit/oxideterm/releases",
+        b"api.github.com/repos/AnalyseDeCircuit/oxideterm/releases",
+        b"github.com/AnalyseDeCircuit/oxideterm/releases",
         b"updater-beta/latest.json",
         b"36E19D6992B57EBB",
         b"dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDM2RTE5RDY5OTJCNTdFQkI",
