@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Automatically detect and rerun GitHub Actions runs broken by transient infrastructure errors.
 
-Covers two transient GitHub Actions / Sigstore infrastructure failure classes:
+Covers three transient GitHub Actions / Sigstore infrastructure failure classes:
 1. Hosted-runner starvation: GitHub-hosted macOS (and occasionally Linux/Windows) runners
    intermittently cancel queued jobs after ~15 minutes before any step starts, recording
    `steps: []`, `runner_id: 0`, and check-run annotation:
@@ -9,6 +9,10 @@ Covers two transient GitHub Actions / Sigstore infrastructure failure classes:
 2. Sigstore / GitHub attestation service 5xx outages in `Attest release artifacts`:
    e.g. "InternalError: error creating tlog entry - (500) unexpected result from transparency log"
    before `Create GitHub Release` executes.
+3. GitHub Actions ArtifactService transient timeouts / 429 / 5xx / network errors in
+   artifact upload/download steps:
+   e.g. "Failed to CreateArtifact: Failed to make request after 5 attempts: Request timeout:
+   /twirp/github.actions.results.api.v1.ArtifactService/CreateArtifact".
 
 When all other jobs either succeeded, were skipped, or only failed in the downstream
 partial-matrix enforcement gate (`sign-and-publish`), this script triggers:
@@ -52,6 +56,42 @@ TRANSIENT_ATTESTATION_PATTERNS = (
     "(502)",
     "(503)",
     "(504)",
+    "service unavailable",
+    "bad gateway",
+    "gateway timeout",
+)
+TRANSIENT_ARTIFACT_STEP_KEYWORDS = ("artifact", "archive", "signing input")
+TRANSIENT_ARTIFACT_NON_RETRYABLE_PATTERNS = (
+    "non-retryable",
+    "no files were found",
+    "artifact storage quota",
+    "usageerror",
+    "digest",
+    "already exists",
+    "(400)",
+    "(401)",
+    "(403)",
+    "(404)",
+    "(409)",
+    "(422)",
+)
+TRANSIENT_ARTIFACT_PATTERNS = (
+    "failed to make request after ",
+    "retry wait of ",
+    "request timeout: /twirp/github.actions.results.api.v1.artifactservice/",
+    "request timeout",
+    "networkerror",
+    "econnreset",
+    "etimedout",
+    "socket hang up",
+    "enotfound",
+    "eai_again",
+    "(429)",
+    "(500)",
+    "(502)",
+    "(503)",
+    "(504)",
+    "too many requests",
     "service unavailable",
     "bad gateway",
     "gateway timeout",
@@ -187,6 +227,45 @@ def is_transient_attestation_step_failure(job: dict[str, Any]) -> bool:
         if s.get("conclusion") in ("failure", "cancelled")
     ]
     return bool(failed_steps) and all(name in TRANSIENT_ATTESTATION_STEP_NAMES for name in failed_steps)
+
+
+def is_artifact_transfer_step_name(name: str) -> bool:
+    """Return True if a step name corresponds to an actions/upload-artifact or download-artifact step."""
+    lowered = name.strip().lower()
+    if lowered.startswith("run actions/upload-artifact@") or lowered.startswith("run actions/download-artifact@"):
+        return True
+    if lowered.startswith("upload ") or lowered.startswith("download "):
+        return any(keyword in lowered for keyword in TRANSIENT_ARTIFACT_STEP_KEYWORDS)
+    return False
+
+
+def is_transient_artifact_step_failure(job: dict[str, Any]) -> bool:
+    """Return True if the job failed solely in artifact upload/download steps."""
+    if job.get("conclusion") != "failure":
+        return False
+    steps = job.get("steps") or []
+    if not steps:
+        return False
+    failed_steps = [
+        str(s.get("name") or "")
+        for s in steps
+        if s.get("conclusion") in ("failure", "cancelled")
+    ]
+    return bool(failed_steps) and all(is_artifact_transfer_step_name(name) for name in failed_steps)
+
+
+def match_transient_artifact_annotation(annotations: list[dict[str, Any]]) -> str:
+    for item in annotations:
+        level = str(item.get("annotation_level") or "failure").strip().lower()
+        if level != "failure":
+            continue
+        message = str(item.get("message") or "").strip()
+        lowered = message.lower()
+        if any(pat in lowered for pat in TRANSIENT_ARTIFACT_NON_RETRYABLE_PATTERNS):
+            continue
+        if any(pat in lowered for pat in TRANSIENT_ARTIFACT_PATTERNS):
+            return message
+    return ""
 
 
 def is_zero_step_unassigned_job(job: dict[str, Any]) -> bool:
@@ -329,6 +408,7 @@ def evaluate_run(
     recoverable_ids: set[int] = set()
     has_starvation = False
     has_transient_attestation = False
+    has_transient_artifact = False
     for job in jobs:
         job_id = int(job["id"])
         if is_zero_step_unassigned_job(job):
@@ -353,6 +433,18 @@ def evaluate_run(
                     )
                     recoverable_ids.add(job_id)
                     has_transient_attestation = True
+            continue
+
+        if is_transient_artifact_step_failure(job):
+            annotations = client.get_json(f"repos/{repo}/check-runs/{job_id}/annotations")
+            if isinstance(annotations, list):
+                matched_msg = match_transient_artifact_annotation(annotations)
+                if matched_msg:
+                    starved.append(
+                        StarvedJob(job_id=job_id, name=str(job.get("name") or job_id), annotation=matched_msg)
+                    )
+                    recoverable_ids.add(job_id)
+                    has_transient_artifact = True
 
     if not starved:
         return EvaluationDecision(
@@ -361,7 +453,7 @@ def evaluate_run(
             attempt,
             False,
             "",
-            "no 0-step hosted-runner starvation or transient attestation error annotation found",
+            "no 0-step hosted-runner starvation, transient attestation, or transient artifact transfer error annotation found",
         )
 
     unrelated_failures: list[str] = []
@@ -392,12 +484,14 @@ def evaluate_run(
     )
     action_suffix = "rerun" if purged_transit else "rerun-failed-jobs"
     endpoint = f"repos/{repo}/actions/runs/{run_id}/{action_suffix}"
-    if has_starvation and has_transient_attestation:
-        failure_desc = "hosted-runner starved / transient attestation failed job(s)"
-    elif has_transient_attestation:
-        failure_desc = "transient attestation failed job(s)"
-    else:
-        failure_desc = "hosted-runner starved job(s)"
+    failure_classes: list[str] = []
+    if has_starvation:
+        failure_classes.append("hosted-runner starved")
+    if has_transient_attestation:
+        failure_classes.append("transient attestation failed")
+    if has_transient_artifact:
+        failure_classes.append("transient artifact transfer failed")
+    failure_desc = f"{' / '.join(failure_classes)} job(s)"
     reason = (
         f"detected {len(starved)} {failure_desc}; "
         f"using {action_suffix}"

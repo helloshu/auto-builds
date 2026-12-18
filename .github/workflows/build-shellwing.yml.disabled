@@ -174,7 +174,7 @@ jobs:
           test -s "source-assets/${SRC_NAME}.tar.gz"
 
       - name: Upload source archive
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: source-shellwing
           path: source-assets/*.tar.gz
@@ -415,7 +415,7 @@ jobs:
           ls -la ../release-assets
 
       - name: Upload desktop release artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-shellwing-${{ matrix.label }}
           path: release-assets/*
@@ -549,7 +549,7 @@ jobs:
           cp "$APK" "../android-build-input/shellwing_${VERSION}_android-unsigned.apk"
 
       - name: Upload Android signing input
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-build-input-shellwing
           path: android-build-input/*.apk
@@ -574,7 +574,7 @@ jobs:
           packages: 'build-tools;37.0.0'
 
       - name: Download Android signing input
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: android-build-input-shellwing
           path: android-input
@@ -628,7 +628,7 @@ jobs:
           test -s "$OUTPUT"
 
       - name: Upload signed Android artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-shellwing-android
           path: release-assets/*.apk
@@ -763,7 +763,7 @@ jobs:
           ls -la ../release-assets
 
       - name: Upload iOS unsigned IPA artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-shellwing-ios
           path: release-assets/*.ipa
@@ -781,14 +781,14 @@ jobs:
       attestations: write
     steps:
       - name: Download release artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
           pattern: release-*
           merge-multiple: true
 
       - name: Download source archive
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
           pattern: source-*

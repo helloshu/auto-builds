@@ -216,7 +216,7 @@ jobs:
           test -s "source-assets/${SRC_NAME}.tar.gz"
 
       - name: Upload source archive
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: source-submarine
           path: source-assets/*.tar.gz
@@ -349,7 +349,7 @@ jobs:
           ls -la "$OUT"
 
       - name: Upload Linux release artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-submarine-linux-x86_64
           path: release-assets/*
@@ -549,7 +549,7 @@ jobs:
           Get-ChildItem $outDir
 
       - name: Upload Windows release artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-submarine-windows-x86_64
           path: release-assets/*
@@ -644,7 +644,7 @@ jobs:
           ls -la ../release-assets
 
       - name: Upload macOS release artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-submarine-macos
           path: release-assets/*
@@ -761,7 +761,7 @@ jobs:
           node scripts/check-android-16k.mjs "$OUT"
 
       - name: Upload Android signing input
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-build-input-submarine
           path: android-build-input/*.apk
@@ -786,7 +786,7 @@ jobs:
           packages: 'build-tools;36.0.0'
 
       - name: Download Android signing input
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: android-build-input-submarine
           path: android-input
@@ -840,7 +840,7 @@ jobs:
           test -s "$OUTPUT"
 
       - name: Upload signed Android artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-submarine-android
           path: release-assets/*.apk
@@ -940,7 +940,7 @@ jobs:
           ls -la ../release-assets
 
       - name: Upload iOS unsigned IPA artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-submarine-ios
           path: release-assets/*.ipa
@@ -958,14 +958,14 @@ jobs:
       attestations: write
     steps:
       - name: Download release artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
           pattern: release-*
           merge-multiple: true
 
       - name: Download source archive
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
           pattern: source-*

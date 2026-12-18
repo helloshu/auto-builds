@@ -444,6 +444,301 @@ class RerunRunnerShortageTests(unittest.TestCase):
         decision = mod.evaluate_run(client, repo, run, max_attempts=3)
         self.assertFalse(decision.should_rerun)
 
+    def test_transient_artifact_create_timeout_triggers_rerun_failed_jobs(self) -> None:
+        repo = "helloshu/auto-builds"
+        run = {
+            "id": 49946457001,
+            "name": "DSH Desktop Auto Build",
+            "workflow_id": 4004,
+            "status": "completed",
+            "conclusion": "failure",
+            "event": "schedule",
+            "head_branch": "main",
+            "run_attempt": 1,
+            "created_at": "2026-12-17T00:59:16Z",
+            "head_repository": {"full_name": repo},
+        }
+        jobs = [
+            {
+                "id": 153947310952,
+                "name": "Check Version",
+                "status": "completed",
+                "conclusion": "success",
+                "runner_id": 1001,
+                "runner_name": "GitHub Actions 1001",
+                "steps": [{"name": "Compare version with upstream", "conclusion": "success"}],
+            },
+            {
+                "id": 153947404415,
+                "name": "Build (linux-arm64)",
+                "status": "completed",
+                "conclusion": "success",
+                "runner_id": 1002,
+                "runner_name": "GitHub Actions 1002",
+                "steps": [{"name": "Upload verified artifacts", "conclusion": "success"}],
+            },
+            {
+                "id": 153947404432,
+                "name": "Build (macos-universal)",
+                "status": "completed",
+                "conclusion": "failure",
+                "runner_id": 1000009744,
+                "runner_name": "GitHub Actions 1000009744",
+                "steps": [
+                    {"name": "Build unsigned universal DMG", "conclusion": "success"},
+                    {"name": "Collect and verify platform artifacts", "conclusion": "success"},
+                    {"name": "Upload verified artifacts", "conclusion": "failure"},
+                    {"name": "Post Run actions/setup-node@49933ea5", "conclusion": "skipped"},
+                    {"name": "Complete job", "conclusion": "success"},
+                ],
+            },
+            {
+                "id": 153966503456,
+                "name": "Create GitHub Release",
+                "status": "completed",
+                "conclusion": "skipped",
+                "runner_id": None,
+                "runner_name": None,
+                "steps": [],
+            },
+        ]
+        client = FakeGitHubClient(
+            {
+                "repos/helloshu/auto-builds/actions/workflows/4004/runs?per_page=15&branch=main": {
+                    "workflow_runs": [run]
+                },
+                "repos/helloshu/auto-builds/actions/runs/49946457001/attempts/1/jobs?per_page=100&page=1": {
+                    "total_count": len(jobs),
+                    "jobs": jobs,
+                },
+                "repos/helloshu/auto-builds/check-runs/153947404432/annotations": [
+                    {
+                        "annotation_level": "warning",
+                        "message": "Node.js 20 is deprecated.",
+                    },
+                    {
+                        "annotation_level": "failure",
+                        "message": (
+                            "Failed to CreateArtifact: Failed to make request after 5 attempts: "
+                            "Request timeout: /twirp/github.actions.results.api.v1.ArtifactService/CreateArtifact"
+                        ),
+                    },
+                    {
+                        "annotation_level": "notice",
+                        "message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.",
+                    },
+                ],
+            }
+        )
+
+        decision = mod.evaluate_run(client, repo, run, max_attempts=3)
+        self.assertTrue(decision.should_rerun)
+        self.assertEqual(
+            decision.endpoint,
+            "repos/helloshu/auto-builds/actions/runs/49946457001/rerun-failed-jobs",
+        )
+        self.assertEqual(len(decision.starved_jobs), 1)
+        self.assertEqual(decision.starved_jobs[0].job_id, 153947404432)
+        self.assertIn("transient artifact transfer failed job(s)", decision.reason)
+
+    def test_transient_artifact_unnamed_vault_step_with_cleanup_transit_uses_full_rerun(self) -> None:
+        repo = "helloshu/auto-builds"
+        run = {
+            "id": 50002,
+            "name": "Build PassVault",
+            "workflow_id": 2002,
+            "status": "completed",
+            "conclusion": "failure",
+            "event": "schedule",
+            "head_branch": "main",
+            "run_attempt": 1,
+            "created_at": "2026-12-17T02:00:00Z",
+            "head_repository": {"full_name": repo},
+        }
+        jobs = [
+            {
+                "id": 911,
+                "name": "build-android",
+                "status": "completed",
+                "conclusion": "failure",
+                "runner_id": 10,
+                "runner_name": "GitHub Actions 10",
+                "steps": [
+                    {
+                        "name": "Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+                        "conclusion": "failure",
+                    }
+                ],
+            },
+            {
+                "id": 912,
+                "name": "sign-and-publish",
+                "status": "completed",
+                "conclusion": "failure",
+                "runner_id": 11,
+                "runner_name": "GitHub Actions 11",
+                "steps": [
+                    {"name": "Enforce full build matrix completion", "conclusion": "failure"},
+                ],
+            },
+            {
+                "id": 913,
+                "name": "cleanup-transit",
+                "status": "completed",
+                "conclusion": "success",
+                "runner_id": 12,
+                "runner_name": "GitHub Actions 12",
+                "steps": [{"name": "Delete temporary encrypted transit artifacts", "conclusion": "success"}],
+            },
+        ]
+        client = FakeGitHubClient(
+            {
+                "repos/helloshu/auto-builds/actions/workflows/2002/runs?per_page=15&branch=main": {
+                    "workflow_runs": [run]
+                },
+                "repos/helloshu/auto-builds/actions/runs/50002/attempts/1/jobs?per_page=100&page=1": {
+                    "total_count": len(jobs),
+                    "jobs": jobs,
+                },
+                "repos/helloshu/auto-builds/check-runs/911/annotations": [
+                    {
+                        "annotation_level": "failure",
+                        "message": "Failed to FinalizeArtifact: Failed to make request after 5 attempts: Failed request: (503) Service Unavailable",
+                    }
+                ],
+            }
+        )
+
+        decision = mod.evaluate_run(client, repo, run, max_attempts=3)
+        self.assertTrue(decision.should_rerun)
+        self.assertEqual(decision.endpoint, "repos/helloshu/auto-builds/actions/runs/50002/rerun")
+
+    def test_transient_artifact_download_429_triggers_rerun_failed_jobs(self) -> None:
+        repo = "helloshu/auto-builds"
+        run = {
+            "id": 50003,
+            "name": "DSH Desktop Auto Build",
+            "workflow_id": 4004,
+            "status": "completed",
+            "conclusion": "failure",
+            "event": "schedule",
+            "head_branch": "main",
+            "run_attempt": 1,
+            "created_at": "2026-12-17T03:00:00Z",
+            "head_repository": {"full_name": repo},
+        }
+        jobs = [
+            {
+                "id": 921,
+                "name": "Create GitHub Release",
+                "status": "completed",
+                "conclusion": "failure",
+                "runner_id": 15,
+                "runner_name": "GitHub Actions 15",
+                "steps": [
+                    {"name": "Download all artifacts", "conclusion": "failure"},
+                    {"name": "Verify complete artifact manifest", "conclusion": "skipped"},
+                ],
+            }
+        ]
+        client = FakeGitHubClient(
+            {
+                "repos/helloshu/auto-builds/actions/workflows/4004/runs?per_page=15&branch=main": {
+                    "workflow_runs": [run]
+                },
+                "repos/helloshu/auto-builds/actions/runs/50003/attempts/1/jobs?per_page=100&page=1": {
+                    "total_count": 1,
+                    "jobs": jobs,
+                },
+                "repos/helloshu/auto-builds/check-runs/921/annotations": [
+                    {
+                        "annotation_level": "failure",
+                        "message": (
+                            "Failed to ListArtifacts: Retry wait of 65000 ms would exceed the maximum total retry wait "
+                            "of 60000 ms: Failed request: (429) Too Many Requests"
+                        ),
+                    }
+                ],
+            }
+        )
+
+        decision = mod.evaluate_run(client, repo, run, max_attempts=3)
+        self.assertTrue(decision.should_rerun)
+        self.assertEqual(decision.endpoint, "repos/helloshu/auto-builds/actions/runs/50003/rerun-failed-jobs")
+
+    def test_non_transient_artifact_errors_are_not_rerun(self) -> None:
+        repo = "helloshu/auto-builds"
+        non_transient_messages = [
+            "No files were found with the provided path: dsh-src/release-assets/*. No artifacts will be uploaded.",
+            "Failed to CreateArtifact: Received non-retryable error: Failed request: (409) Conflict: an artifact with this name already exists on the workflow run",
+            "Artifact storage quota has been hit. Unable to upload any new artifacts.",
+            "Computed digest does not match expected digest for artifact release-macos-universal",
+        ]
+        for idx, message in enumerate(non_transient_messages, start=1):
+            run_id = 50100 + idx
+            job_id = 950 + idx
+            run = {
+                "id": run_id,
+                "name": "DSH Desktop Auto Build",
+                "workflow_id": 4004,
+                "status": "completed",
+                "conclusion": "failure",
+                "event": "schedule",
+                "head_branch": "main",
+                "run_attempt": 1,
+                "created_at": "2026-12-17T04:00:00Z",
+                "head_repository": {"full_name": repo},
+            }
+            jobs = [
+                {
+                    "id": job_id,
+                    "name": "Build (macos-universal)",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "runner_id": 20,
+                    "runner_name": "GitHub Actions 20",
+                    "steps": [{"name": "Upload verified artifacts", "conclusion": "failure"}],
+                }
+            ]
+            client = FakeGitHubClient(
+                {
+                    "repos/helloshu/auto-builds/actions/workflows/4004/runs?per_page=15&branch=main": {
+                        "workflow_runs": [run]
+                    },
+                    f"repos/helloshu/auto-builds/actions/runs/{run_id}/attempts/1/jobs?per_page=100&page=1": {
+                        "total_count": 1,
+                        "jobs": jobs,
+                    },
+                    f"repos/helloshu/auto-builds/check-runs/{job_id}/annotations": [
+                        {"annotation_level": "failure", "message": message}
+                    ],
+                }
+            )
+            with self.subTest(message=message):
+                decision = mod.evaluate_run(client, repo, run, max_attempts=3)
+                self.assertFalse(decision.should_rerun)
+
+    def test_all_workflow_artifact_steps_are_recognized(self) -> None:
+        for path in sorted((REPO_ROOT / ".github/workflows").glob("build-*.yml")):
+            lines = path.read_text(encoding="utf-8").splitlines()
+            for idx, line in enumerate(lines):
+                if "actions/upload-artifact@" not in line and "actions/download-artifact@" not in line:
+                    continue
+                if re.match(r"^\s*-\s*uses:", line):
+                    action_ref = line.split("uses:", 1)[1].split("#", 1)[0].strip()
+                    step_name = f"Run {action_ref}"
+                else:
+                    step_name = ""
+                    for back in range(idx - 1, max(-1, idx - 5), -1):
+                        m = re.match(r"^\s*-\s*name:\s*(.+?)\s*$", lines[back])
+                        if m:
+                            step_name = m.group(1).strip().strip("'\"")
+                            break
+                self.assertTrue(
+                    mod.is_artifact_transfer_step_name(step_name),
+                    f"Unrecognized artifact step name {step_name!r} in {path.name}:{idx + 1}",
+                )
+
     def test_max_attempts_and_superseding_and_untrusted_guards(self) -> None:
         repo = "helloshu/auto-builds"
         capped = _base_c001apk_run(attempt=3)

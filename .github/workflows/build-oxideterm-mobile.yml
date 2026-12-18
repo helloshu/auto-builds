@@ -171,7 +171,7 @@ jobs:
           test -s "source-assets/${SRC_NAME}.tar.gz"
 
       - name: Upload source archive
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: source-oxideterm-mobile
           path: source-assets/*.tar.gz
@@ -282,7 +282,7 @@ jobs:
           ls -la ../android-build-input
 
       - name: Upload Android signing inputs
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-build-input-oxideterm-mobile
           path: android-build-input/*.apk
@@ -314,7 +314,7 @@ jobs:
         run: bash .github/scripts/install-android-sdk.sh "build-tools;${ANDROID_BUILD_TOOLS}"
 
       - name: Download Android signing inputs
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: android-build-input-oxideterm-mobile
           path: android-input
@@ -358,7 +358,7 @@ jobs:
           ls -la release-assets
 
       - name: Upload signed Android artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-oxideterm-mobile-android
           path: release-assets/*.apk
@@ -452,7 +452,7 @@ jobs:
           ls -la ../release-assets
 
       - name: Upload unsigned iOS IPA artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-oxideterm-mobile-ios
           path: release-assets/*.ipa
@@ -470,14 +470,14 @@ jobs:
       attestations: write
     steps:
       - name: Download release artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
           pattern: release-*
           merge-multiple: true
 
       - name: Download source archive
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
           pattern: source-*
