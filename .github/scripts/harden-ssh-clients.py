@@ -491,9 +491,37 @@ def prepare_shellrs_android(src: Path, core_src: Path | None) -> None:
     assert_git_files_clean(src, ["gradle/libs.versions.toml"])
 
 
+def _resolve_oxideterm_crate(src: Path, crate_name: str) -> Path:
+    """Resolve an OxideTerm workspace crate across flat (`crates/<name>`) and grouped (`crates/*/<name>`) layouts."""
+    crates_root = src / "crates"
+    direct = crates_root / crate_name
+    if direct.is_dir():
+        return direct
+    if crates_root.is_dir():
+        matches = [
+            manifest.parent
+            for manifest in sorted(crates_root.rglob("Cargo.toml"))
+            if manifest.parent.name == crate_name
+            and "vendor" not in manifest.relative_to(crates_root).parts
+        ]
+        if not matches:
+            matches = [
+                cand
+                for cand in sorted(crates_root.glob(f"*/{crate_name}"))
+                if cand.is_dir()
+            ]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            rels = ", ".join(m.relative_to(src).as_posix() for m in matches)
+            raise HardeningError(f"Ambiguous OxideTerm crate directories for {crate_name}: {rels}")
+    raise HardeningError(f"Expected OxideTerm crate directory missing under {crates_root}: {crate_name}")
+
+
 def prepare_oxideterm(src: Path) -> None:
     # 1. Remove git-committed prebuilt remote agent ELF binaries before magic scan
-    agents_dir = src / "crates" / "oxideterm-gpui-app" / "resources" / "agents"
+    gpui_app_dir = _resolve_oxideterm_crate(src, "oxideterm-gpui-app")
+    agents_dir = gpui_app_dir / "resources" / "agents"
     removed_agents: list[str] = []
     if agents_dir.is_dir():
         for entry in sorted(agents_dir.iterdir()):
@@ -511,86 +539,101 @@ def prepare_oxideterm(src: Path) -> None:
     agent_lock = src / "agent" / "Cargo.lock"
     if agent_lock.is_file():
         verify_cargo_lock_sources(agent_lock)
+    for vendor_lock in sorted(src.glob("crates/vendor/*/Cargo.lock")):
+        if vendor_lock.is_file():
+            verify_cargo_lock_sources(vendor_lock)
 
     # 2. Remove unverified std::env::current_dir() remote-agent fallback
-    agent_install = src / "crates" / "oxideterm-ide-fs" / "src" / "agent" / "install.rs"
-    if agent_install.is_file():
-        itext = agent_install.read_text(encoding="utf-8")
-        new_itext = re.sub(
-            r"\s*if\s+let\s+Ok\(\s*cwd\s*\)\s*=\s*std::env::current_dir\(\)\s*\{[^}]*\}",
-            "",
-            itext,
-            flags=re.DOTALL,
+    ide_fs_dir = _resolve_oxideterm_crate(src, "oxideterm-ide-fs")
+    agent_install = ide_fs_dir / "src" / "agent" / "install.rs"
+    if not agent_install.is_file():
+        raise HardeningError(f"Expected remote-agent installer source missing: {agent_install}")
+    itext = agent_install.read_text(encoding="utf-8")
+    new_itext = re.sub(
+        r"\s*if\s+let\s+Ok\(\s*cwd\s*\)\s*=\s*std::env::current_dir\(\)\s*\{[^}]*\}",
+        "",
+        itext,
+        flags=re.DOTALL,
+    )
+    if "current_dir()" in new_itext:
+        raise HardeningError(
+            f"Failed to remove std::env::current_dir() fallback from {agent_install.relative_to(src).as_posix()}"
         )
-        if "current_dir()" in new_itext:
-            raise HardeningError(
-                "Failed to remove std::env::current_dir() fallback from crates/oxideterm-ide-fs/src/agent/install.rs"
-            )
-        if new_itext != itext:
-            agent_install.write_text(new_itext, encoding="utf-8")
-            log("removed unverified current_dir() remote-agent fallback in oxideterm-ide-fs")
+    if new_itext != itext:
+        agent_install.write_text(new_itext, encoding="utf-8")
+        log("removed unverified current_dir() remote-agent fallback in oxideterm-ide-fs")
 
     # 3. Default auto_check_updates to false
-    term_settings = src / "crates" / "oxideterm-settings" / "src" / "model" / "terminal.rs"
-    if term_settings.is_file():
-        stext = term_settings.read_text(encoding="utf-8")
-        new_stext = re.sub(
-            r"(fn\s+default_auto_check_updates\s*\(\s*\)\s*->\s*bool\s*\{\s*)true(\s*\})",
-            r"\1false\2",
-            stext,
-            count=1,
+    settings_dir = _resolve_oxideterm_crate(src, "oxideterm-settings")
+    term_settings = settings_dir / "src" / "model" / "terminal.rs"
+    if not term_settings.is_file():
+        raise HardeningError(f"Expected settings model source missing: {term_settings}")
+    stext = term_settings.read_text(encoding="utf-8")
+    new_stext = re.sub(
+        r"(fn\s+default_auto_check_updates\s*\(\s*\)\s*->\s*bool\s*\{\s*)true(\s*\})",
+        r"\1false\2",
+        stext,
+        count=1,
+    )
+    if not re.search(r"fn\s+default_auto_check_updates\s*\(\s*\)\s*->\s*bool\s*\{\s*false\s*\}", new_stext):
+        raise HardeningError(
+            f"Failed to disable default_auto_check_updates in {term_settings.relative_to(src).as_posix()}"
         )
-        if new_stext != stext:
-            term_settings.write_text(new_stext, encoding="utf-8")
-            log("disabled default_auto_check_updates in oxideterm-settings")
+    if new_stext != stext:
+        term_settings.write_text(new_stext, encoding="utf-8")
+        log("disabled default_auto_check_updates in oxideterm-settings")
 
     # 4. Strip upstream updater endpoints & signing pubkey so hardened builds never
     #    phone home to AtomGit/GitHub updater feeds or overwrite themselves.
-    integrity_rs = src / "crates" / "oxideterm-update" / "src" / "integrity.rs"
-    if integrity_rs.is_file():
-        utext = integrity_rs.read_text(encoding="utf-8")
-        utext, _ = _replace_rust_str_const(utext, "OXIDETERM_UPDATER_PUBKEY", "")
-        if "36E19D6992B57EBB" in utext or "dW50cnVzdGVkIGNvbW1lbnQ" in utext:
-            raise HardeningError("Failed to sanitize OXIDETERM_UPDATER_PUBKEY in oxideterm-update")
-        integrity_rs.write_text(utext, encoding="utf-8")
+    update_src_dir = _resolve_oxideterm_crate(src, "oxideterm-update") / "src"
+    integrity_rs = update_src_dir / "integrity.rs"
+    if not integrity_rs.is_file():
+        raise HardeningError(f"Expected updater integrity source missing: {integrity_rs}")
+    utext = integrity_rs.read_text(encoding="utf-8")
+    utext, _ = _replace_rust_str_const(utext, "OXIDETERM_UPDATER_PUBKEY", "")
+    if "36E19D6992B57EBB" in utext or "dW50cnVzdGVkIGNvbW1lbnQ" in utext:
+        raise HardeningError("Failed to sanitize OXIDETERM_UPDATER_PUBKEY in oxideterm-update")
+    integrity_rs.write_text(utext, encoding="utf-8")
 
-    channel_rs = src / "crates" / "oxideterm-update" / "src" / "channel.rs"
-    if channel_rs.is_file():
-        ctext = channel_rs.read_text(encoding="utf-8")
-        for cname in (
-            "STABLE_UPDATE_ENDPOINT",
-            "BETA_UPDATE_ENDPOINT",
-            "GITHUB_RELEASE_DOWNLOAD_PREFIX",
-            "ATOMGIT_RELEASE_DOWNLOAD_PREFIX",
-            "ATOMGIT_LATEST_RELEASE_API_URL",
-            "ATOMGIT_BETA_UPDATE_ENDPOINT",
-        ):
-            ctext, _ = _replace_rust_str_const(ctext, cname, "")
-        # Strip non-test code lines check
-        prod_ctext = ctext.split("#[cfg(test)]", 1)[0]
-        if (
-            "atomgit.com" in prod_ctext
-            or "updater-beta" in prod_ctext
-            or "AnalyseDeCircuit/oxideterm/releases" in prod_ctext
-        ):
-            raise HardeningError("Failed to sanitize updater endpoints in oxideterm-update/src/channel.rs")
-        channel_rs.write_text(ctext, encoding="utf-8")
+    channel_rs = update_src_dir / "channel.rs"
+    if not channel_rs.is_file():
+        raise HardeningError(f"Expected updater channel source missing: {channel_rs}")
+    ctext = channel_rs.read_text(encoding="utf-8")
+    for cname in (
+        "STABLE_UPDATE_ENDPOINT",
+        "BETA_UPDATE_ENDPOINT",
+        "GITHUB_RELEASE_DOWNLOAD_PREFIX",
+        "ATOMGIT_RELEASE_DOWNLOAD_PREFIX",
+        "ATOMGIT_LATEST_RELEASE_API_URL",
+        "ATOMGIT_BETA_UPDATE_ENDPOINT",
+    ):
+        ctext, _ = _replace_rust_str_const(ctext, cname, "")
+    # Strip non-test code lines check
+    prod_ctext = ctext.split("#[cfg(test)]", 1)[0]
+    if (
+        "atomgit.com" in prod_ctext
+        or "updater-beta" in prod_ctext
+        or "AnalyseDeCircuit/oxideterm/releases" in prod_ctext
+    ):
+        raise HardeningError("Failed to sanitize updater endpoints in oxideterm-update/src/channel.rs")
+    channel_rs.write_text(ctext, encoding="utf-8")
 
-    history_rs = src / "crates" / "oxideterm-update" / "src" / "history.rs"
-    if history_rs.is_file():
-        htext = history_rs.read_text(encoding="utf-8")
-        for cname in (
-            "GITHUB_RELEASES_API_URL",
-            "GITHUB_RELEASE_TAG_PREFIX",
-            "ATOMGIT_RELEASES_API_URL",
-            "ATOMGIT_RELEASE_TAG_PREFIX",
-        ):
-            htext, _ = _replace_rust_str_const(htext, cname, "")
-        prod_htext = htext.split("#[cfg(test)]", 1)[0]
-        if "atomgit.com" in prod_htext or "AnalyseDeCircuit/oxideterm/releases" in prod_htext:
-            raise HardeningError("Failed to sanitize release history URLs in oxideterm-update/src/history.rs")
-        history_rs.write_text(htext, encoding="utf-8")
-        log("sanitized upstream online updater endpoints and public key in oxideterm-update")
+    history_rs = update_src_dir / "history.rs"
+    if not history_rs.is_file():
+        raise HardeningError(f"Expected updater history source missing: {history_rs}")
+    htext = history_rs.read_text(encoding="utf-8")
+    for cname in (
+        "GITHUB_RELEASES_API_URL",
+        "GITHUB_RELEASE_TAG_PREFIX",
+        "ATOMGIT_RELEASES_API_URL",
+        "ATOMGIT_RELEASE_TAG_PREFIX",
+    ):
+        htext, _ = _replace_rust_str_const(htext, cname, "")
+    prod_htext = htext.split("#[cfg(test)]", 1)[0]
+    if "atomgit.com" in prod_htext or "AnalyseDeCircuit/oxideterm/releases" in prod_htext:
+        raise HardeningError("Failed to sanitize release history URLs in oxideterm-update/src/history.rs")
+    history_rs.write_text(htext, encoding="utf-8")
+    log("sanitized upstream online updater endpoints and public key in oxideterm-update")
 
     assert_git_files_clean(src, ["Cargo.toml", "Cargo.lock"])
 
@@ -806,6 +849,16 @@ def verify_oxideterm_artifact(paths: list[Path]) -> None:
         b"36E19D6992B57EBB",
         b"dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDM2RTE5RDY5OTJCNTdFQkI",
     )
+    oxideterm_executables = {
+        "oxideterm-native",
+        "oxideterm-native.exe",
+        "oxideterm-update-helper",
+        "oxideterm-update-helper.exe",
+        "oxideterm",
+        "oxideterm.exe",
+        "OxideTerm",
+        "OxideTerm.exe",
+    }
     checked = 0
     for path in paths:
         if not path.exists():
@@ -820,7 +873,7 @@ def verify_oxideterm_artifact(paths: list[Path]) -> None:
                     for entry in zf.namelist():
                         if "oxideterm-agent" in Path(entry).name:
                             raise HardeningError(f"Unexpected bundled remote agent {entry} in {item}")
-                        if Path(entry).name in {"oxideterm-native", "oxideterm-native.exe", "OxideTerm", "OxideTerm.exe"}:
+                        if Path(entry).name in oxideterm_executables:
                             _scan_forbidden_bytes(f"{item}!{entry}", zf.read(entry), forbidden_binary)
                 checked += 1
             elif name.endswith(".tar.gz"):
@@ -828,12 +881,7 @@ def verify_oxideterm_artifact(paths: list[Path]) -> None:
                     for member in tf.getmembers():
                         if "oxideterm-agent" in Path(member.name).name:
                             raise HardeningError(f"Unexpected bundled remote agent {member.name} in {item}")
-                        if member.isfile() and Path(member.name).name in {
-                            "oxideterm-native",
-                            "oxideterm-native.exe",
-                            "OxideTerm",
-                            "OxideTerm.exe",
-                        }:
+                        if member.isfile() and Path(member.name).name in oxideterm_executables:
                             extracted = tf.extractfile(member)
                             if extracted is not None:
                                 _scan_forbidden_bytes(
