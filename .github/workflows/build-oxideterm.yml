@@ -504,6 +504,8 @@ jobs:
     timeout-minutes: 120
     strategy:
       fail-fast: false
+      # 串行调度 macOS 矩阵，避免第二个 macos-15 任务在排队等待首个任务释放时触发 15 分钟托管 Runner 饥饿取消
+      max-parallel: 1
       matrix:
         include:
           - label: macos-arm64

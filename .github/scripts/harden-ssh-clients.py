@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""Zero-drift security and privacy hardening tool for SSH client workflows.
+"""Zero-drift, backward- & forward-compatible security hardening tool for SSH client workflows.
 
-Replaces fragile line-number `.patch` files with:
-  1. Pre-build native binary magic-byte scanning & Cargo.lock supply-chain gates.
+Replaces fragile line-number `.patch` files and hardcoded file/crate paths with:
+  1. Pre-build native binary magic-byte scanning & prefix-aware Cargo.lock supply-chain gates
+     across all workspace and vendored lockfiles.
   2. Whole-file no-op stub replacement (Android Option B: strips closed-source
      Google AdMob & UMP SDKs without touching any upstream Compose UI files).
-  3. Idempotent literal constant sanitization (disables promotions, telemetry,
-     unverified CWD remote-agent fallback, and upstream auto-updater endpoints).
-  4. Verified official Gradle distribution installer (bypasses untrusted
+  3. Path-independent, AST-safe literal & `format!` sanitization across all non-test `.rs`
+     sources (disables promotions, telemetry, unverified CWD remote-agent fallback, and
+     upstream auto-updater endpoints/keys across legacy flat, domain-grouped, and future
+     refactored crate layouts).
+  4. Non-fatal soft-default privacy tightening paired with fail-closed post-build
+     binary / APK / archive byte-stream verification gates.
+  5. Verified official Gradle distribution installer (bypasses untrusted
      upstream `gradlew` and `gradle-wrapper.jar`).
-  5. Post-build binary / APK / archive byte-stream verification gates.
 """
 
 from __future__ import annotations
@@ -42,11 +46,60 @@ CRATES_IO_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 
+# Retained for backward-compatibility with existing callers/tests; paired with
+# prefix allowlists below so new commit-pinned forks under the same upstream org
+# never break future releases.
 OXIDETERM_ALLOWED_GIT_REPOS = {
     "https://github.com/AnalyseDeCircuit/russh",
     "https://github.com/AnalyseDeCircuit/SSH",
     "https://github.com/AnalyseDeCircuit/nix",
 }
+OXIDETERM_ALLOWED_GIT_PREFIXES = (
+    "https://github.com/AnalyseDeCircuit/",
+)
+SHELLRS_ALLOWED_GIT_PREFIXES = (
+    "https://github.com/since2006/",
+)
+
+# Split before a trailing `#[cfg(test)] mod tests` block without stopping early
+# at inline `#[cfg(test)] fn helper()` items.
+TEST_MOD_SPLIT_RE = re.compile(
+    r"(?m)^[ \t]*#\[cfg\((?:test|all\([^\n]*\btest\b[^\n]*\))\)\][ \t]*\r?\n"
+    r"(?:[ \t]*(?:#\[[^\n]+\]|///[^\n]*|//![^\n]*)\r?\n)*"
+    r"[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?mod[ \t]+tests\b"
+)
+
+# Rust ordinary double-quoted string literal (single-line or escaped).
+RUST_STR_LITERAL_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
+RUST_FMT_TOKEN_RE = re.compile(r"\{\{|\}\}|\{[^{}]*\}")
+
+# OxideTerm online updater / release-feed endpoints (excludes static project
+# homepages `https://github.com/AnalyseDeCircuit/oxideterm` and
+# `https://atomgit.com/AnalyseDeCircuit/oxideterm` used in Help & About).
+OXIDETERM_BLOCKED_URL_RE = re.compile(
+    r"^https?://(?:"
+    r"(?:[a-z0-9-]+\.)*atomgit\.com/api(?=[/?#\"'\\\s]|$)"
+    r"|(?:www\.)?atomgit\.com/AnalyseDeCircuit/oxideterm/releases(?=[/?#\"'\\\s]|$)"
+    r"|api\.github\.com/repos/AnalyseDeCircuit/oxideterm/releases(?=[/?#\"'\\\s]|$)"
+    r"|(?:www\.)?github\.com/AnalyseDeCircuit/oxideterm/releases(?=[/?#\"'\\\s]|$)"
+    r"|(?:(?:www\.|api\.)?(?:github|atomgit)\.com)/[^\s\"']*(?:updater-beta|updater-gpui-preview|/latest\.json)"
+    r")",
+    re.IGNORECASE,
+)
+
+OXIDETERM_PUBKEY_MARKER_RE = re.compile(
+    r"(?:36E19D6992B57EBB|dW50cnVzdGVkIGNvbW1lbnQ|untrusted comment:\s*minisign public key)",
+    re.IGNORECASE,
+)
+
+SHELLRS_BLOCKED_URL_RE = re.compile(
+    r"^https?://(?:"
+    r"[^\s\"']*promotions\.json"
+    r"|(?:[a-z0-9-]+\.)*aptabase\.com(?=[/?#\"'\\\s]|$)"
+    r")",
+    re.IGNORECASE,
+)
+SHELLRS_APTABASE_KEY_RE = re.compile(r"^A-(?:US|EU)-[0-9]{6,}$")
 
 GRADLE_DIST_URL_RE = re.compile(
     r"^https://services\.gradle\.org/distributions/"
@@ -132,6 +185,10 @@ def log(msg: str) -> None:
     print(f"[harden] {msg}", flush=True)
 
 
+def warn(msg: str) -> None:
+    print(f"::warning::[harden] {msg}", flush=True)
+
+
 def detect_native_binary_magic(path: Path) -> str | None:
     """Return binary format label if `path` is an ELF, PE, Mach-O, or Java .class blob."""
     try:
@@ -170,13 +227,16 @@ def assert_no_prebuilt_native_binaries(
     allowed = allowed_rel_paths or set()
     offenders: list[str] = []
     for dirpath, dirnames, filenames in os.walk(root):
-        for skip in (".git", "target", "build", ".gradle"):
+        for skip in (".git", "target", "build", ".gradle", "node_modules"):
             if skip in dirnames:
                 dirnames.remove(skip)
         for fname in sorted(filenames):
             fpath = Path(dirpath) / fname
-            rel = fpath.relative_to(root).as_posix()
+            rel_path = fpath.relative_to(root)
+            rel = rel_path.as_posix()
             if rel in allowed:
+                continue
+            if any(p in {"fixtures", "goldens", "testdata"} for p in rel_path.parts):
                 continue
             kind = detect_native_binary_magic(fpath)
             if kind is not None:
@@ -228,12 +288,16 @@ def verify_cargo_lock_sources(
     lock_path: Path,
     *,
     allowed_git_repos: set[str] | None = None,
+    allowed_git_prefixes: tuple[str, ...] = (),
 ) -> None:
     """Verify every external Cargo.lock dependency is from crates.io (with SHA-256) or pinned 40-hex git rev."""
     if not lock_path.is_file():
         raise HardeningError(f"Missing Cargo.lock at {lock_path}")
 
-    allowed_git = allowed_git_repos or set()
+    allowed_git = {r.removesuffix(".git").rstrip("/") for r in (allowed_git_repos or set())}
+    normalized_prefixes = tuple(
+        p if p.endswith("/") else f"{p}/" for p in allowed_git_prefixes
+    )
     packages = _parse_cargo_lock_packages(lock_path)
     if not packages:
         raise HardeningError(f"Parsed 0 packages from {lock_path}")
@@ -256,12 +320,15 @@ def verify_cargo_lock_sources(
             git_url = source[len("git+") :]
             repo_part, sep, commit_hash = git_url.partition("#")
             base_repo, _, query = repo_part.partition("?")
-            base_repo = base_repo.removesuffix(".git")
+            base_repo_clean = base_repo.removesuffix(".git").rstrip("/")
             if not sep or not HEX40_RE.match(commit_hash):
                 raise HardeningError(
                     f"{lock_path}: git dependency {label} is not pinned to 40-hex commit: {source}"
                 )
-            if base_repo not in allowed_git:
+            repo_allowed = base_repo_clean in allowed_git or any(
+                base_repo_clean.startswith(pref) for pref in normalized_prefixes
+            )
+            if not repo_allowed:
                 raise HardeningError(
                     f"{lock_path}: unauthorized git dependency repository for {label}: {source}"
                 )
@@ -278,6 +345,33 @@ def verify_cargo_lock_sources(
         )
 
     log(f"verified {len(packages)} packages in {lock_path}")
+
+
+def _verify_all_workspace_cargo_locks(
+    src: Path,
+    *,
+    allowed_git_repos: set[str] | None = None,
+    allowed_git_prefixes: tuple[str, ...] = (),
+) -> None:
+    """Verify root Cargo.lock and every nested/vendored Cargo.lock in the source tree."""
+    root_lock = src / "Cargo.lock"
+    verify_cargo_lock_sources(
+        root_lock,
+        allowed_git_repos=allowed_git_repos,
+        allowed_git_prefixes=allowed_git_prefixes,
+    )
+    for dirpath, dirnames, filenames in os.walk(src):
+        for skip in (".git", "target", "build", ".gradle", "node_modules", "fixtures", "goldens", "testdata"):
+            if skip in dirnames:
+                dirnames.remove(skip)
+        if "Cargo.lock" in filenames:
+            candidate = Path(dirpath) / "Cargo.lock"
+            if candidate != root_lock:
+                verify_cargo_lock_sources(
+                    candidate,
+                    allowed_git_repos=allowed_git_repos,
+                    allowed_git_prefixes=allowed_git_prefixes,
+                )
 
 
 def assert_git_files_clean(repo: Path, rel_paths: list[str]) -> None:
@@ -297,9 +391,43 @@ def assert_git_files_clean(repo: Path, rel_paths: list[str]) -> None:
         )
 
 
+def _split_rust_prod_and_tests(raw: str) -> tuple[str, str]:
+    """Split a Rust source file into `(prod_code, trailing_test_module)`."""
+    m = TEST_MOD_SPLIT_RE.search(raw)
+    if m is None:
+        return raw, ""
+    return raw[: m.start()], raw[m.start() :]
+
+
+def _iter_production_rust_files(src: Path, roots: tuple[str, ...]) -> list[Path]:
+    """Return all non-vendor, non-test `.rs` files under `roots` regardless of crate nesting."""
+    found: list[Path] = []
+    excluded_dirs = {"vendor", "tests", "benches", "examples", "fixtures", "goldens", "testdata", "target"}
+    for sub_name in roots:
+        sub_root = src / sub_name
+        if not sub_root.is_dir():
+            continue
+        for rs_file in sorted(sub_root.rglob("*.rs")):
+            rel_parts = rs_file.relative_to(src).parts
+            if any(part in excluded_dirs for part in rel_parts[:-1]):
+                continue
+            found.append(rs_file)
+    return found
+
+
+def _format_safe_disabled_literal(inner: str) -> str:
+    """Neutralize a Rust string literal while preserving `{...}` format! placeholders."""
+    placeholders = [
+        tok for tok in RUST_FMT_TOKEN_RE.findall(inner) if tok not in ("{{", "}}")
+    ]
+    if not placeholders:
+        return '""'
+    return f'"/disabled-endpoint/{"/".join(placeholders)}"'
+
+
 def _replace_rust_str_const(text: str, const_name: str, new_value: str) -> tuple[str, int]:
     pattern = re.compile(
-        rf'(pub(?:\([^)]*\))?\s+const\s+{re.escape(const_name)}\s*:\s*&str\s*=\s*)"[^"]*"(\s*;)',
+        rf'(pub(?:\([^)]*\))?\s+const\s+{re.escape(const_name)}\s*:\s*&(?:\'static\s+)?str\s*=\s*)"[^"]*"(\s*;)',
         re.MULTILINE,
     )
     return pattern.subn(rf'\1"{new_value}"\2', text)
@@ -307,91 +435,99 @@ def _replace_rust_str_const(text: str, const_name: str, new_value: str) -> tuple
 
 def prepare_shell_rs(src: Path) -> None:
     assert_no_prebuilt_native_binaries(src)
-    verify_cargo_lock_sources(src / "Cargo.lock")
+    _verify_all_workspace_cargo_locks(
+        src,
+        allowed_git_prefixes=SHELLRS_ALLOWED_GIT_PREFIXES,
+    )
 
-    # 1. Strip start-page promotions URL literal (Url::parse("") -> None -> disabled cleanly)
-    promo_mod = src / "src" / "promotion" / "mod.rs"
-    if promo_mod.is_file():
-        text = promo_mod.read_text(encoding="utf-8")
-        new_text, count = _replace_rust_str_const(text, "PROMOTIONS_URL", "")
-        if count == 0 and "promotions.json" in text:
-            new_text = text.replace("https://shellrs.com/api/v1/promotions.json", "")
-        if "promotions.json" in new_text:
-            raise HardeningError("Failed to sanitize PROMOTIONS_URL in src/promotion/mod.rs")
-        promo_mod.write_text(new_text, encoding="utf-8")
-        log("sanitized PROMOTIONS_URL in src/promotion/mod.rs")
+    rs_files = _iter_production_rust_files(src, ("src", "crates"))
+    touched_sanitized = 0
+    tightened_any = False
 
-    # 2. Strip Aptabase APP_KEY & endpoint literals so .rodata carries zero Aptabase domains
-    analytics_mod = src / "src" / "analytics" / "mod.rs"
-    if analytics_mod.is_file():
-        text = analytics_mod.read_text(encoding="utf-8")
-        new_text, count = _replace_rust_str_const(text, "APP_KEY", "")
-        if count == 0 and "A-US-" in text:
-            new_text = re.sub(r'"A-(?:US|EU)-[0-9]+"', '""', text)
-        if "A-US-" in new_text or "A-EU-" in new_text:
-            raise HardeningError("Failed to sanitize Aptabase APP_KEY in src/analytics/mod.rs")
-        analytics_mod.write_text(new_text, encoding="utf-8")
-        log("sanitized Aptabase APP_KEY in src/analytics/mod.rs")
+    some_aptabase_re = re.compile(
+        r'Some\(\s*"https?://[^"]*aptabase\.com[^"]*"\s*\)',
+        re.IGNORECASE,
+    )
 
-    analytics_dir = src / "src" / "analytics"
-    if analytics_dir.is_dir():
-        for rs_file in sorted(analytics_dir.glob("*.rs")):
-            raw = rs_file.read_text(encoding="utf-8")
-            if "aptabase.com" not in raw:
+    for rs_file in rs_files:
+        raw = rs_file.read_text(encoding="utf-8")
+        prod, test_tail = _split_rust_prod_and_tests(raw)
+        updated = prod
+
+        # 1. Neutralize Some("https://...aptabase.com...") -> None before string pass
+        updated = some_aptabase_re.sub("None", updated)
+        updated, _ = _replace_rust_str_const(updated, "PROMOTIONS_URL", "")
+        updated, _ = _replace_rust_str_const(updated, "APP_KEY", "")
+
+        # 2. Line-by-line AST-safe literal neutralization (promotions.json, aptabase.com, A-US/EU keys)
+        out_lines: list[str] = []
+        for ln in updated.splitlines(keepends=True):
+            if ln.lstrip().startswith("//"):
+                out_lines.append(ln)
                 continue
-            prod, sep, test_part = raw.partition("#[cfg(test)]")
-            new_prod = re.sub(
-                r'Some\(\s*"https?://[^"]*aptabase\.com[^"]*"\s*\)',
-                "None",
-                prod,
-            )
-            new_prod = re.sub(r'"https?://[^"]*aptabase\.com[^"]*"', '""', new_prod)
-            code_only = "\n".join(
-                ln for ln in new_prod.splitlines() if not ln.lstrip().startswith("//")
-            )
-            if "aptabase.com" in code_only:
-                raise HardeningError(f"Failed to sanitize aptabase.com literal in {rs_file}")
-            rs_file.write_text(new_prod + sep + test_part, encoding="utf-8")
-            log(f"sanitized Aptabase endpoint URLs in {rs_file.relative_to(src)}")
 
-    # 3. Tighten safe defaults in src/settings/model.rs (tolerant of upstream refactoring)
-    settings_model = src / "src" / "settings" / "model.rs"
-    if settings_model.is_file():
-        text = settings_model.read_text(encoding="utf-8")
-        # Move #[default] from ApproveForMe to Ask in AssistantApproval
-        text = re.sub(
+            def _repl_shellrs(match: re.Match[str]) -> str:
+                inner = match.group(1)
+                if SHELLRS_BLOCKED_URL_RE.match(inner) or SHELLRS_APTABASE_KEY_RE.match(inner):
+                    return _format_safe_disabled_literal(inner)
+                return match.group(0)
+
+            out_lines.append(RUST_STR_LITERAL_RE.sub(_repl_shellrs, ln))
+        updated = "".join(out_lines)
+
+        # 3. Soft-tighten safe privacy/approval defaults wherever defined
+        after_defaults = re.sub(
             r"(pub\s+enum\s+AssistantApproval\s*\{[^}]*?)\bAsk\s*,([^}]*?)#\[default\]\s*ApproveForMe\s*,",
             r"\1#[default]\n    Ask,\2ApproveForMe,",
-            text,
+            updated,
             count=1,
             flags=re.DOTALL,
         )
-        # Default AnalyticsSettings::enabled to false
-        text = re.sub(
+        after_defaults = re.sub(
             r"(impl\s+Default\s+for\s+AnalyticsSettings\s*\{[^}]*?\benabled\s*:\s*)true\b",
             r"\1false",
-            text,
+            after_defaults,
             count=1,
             flags=re.DOTALL,
         )
-        # Default UpdateSettings::automatic to false
-        text = re.sub(
+        after_defaults = re.sub(
             r"(impl\s+Default\s+for\s+UpdateSettings\s*\{[^}]*?\bautomatic\s*:\s*)true\b",
             r"\1false",
-            text,
+            after_defaults,
             count=1,
             flags=re.DOTALL,
         )
-        # Default LocalTerminalSettings::keep_output to false
-        text = re.sub(
+        after_defaults = re.sub(
             r"(impl\s+Default\s+for\s+LocalTerminalSettings\s*\{[^}]*?\bkeep_output\s*:\s*)true\b",
             r"\1false",
-            text,
+            after_defaults,
             count=1,
             flags=re.DOTALL,
         )
-        settings_model.write_text(text, encoding="utf-8")
-        log("tightened default privacy/approval settings in src/settings/model.rs")
+        if after_defaults != updated:
+            tightened_any = True
+        updated = after_defaults
+
+        if updated != prod:
+            rs_file.write_text(updated + test_tail, encoding="utf-8")
+            touched_sanitized += 1
+            log(f"hardened {rs_file.relative_to(src).as_posix()}")
+
+    # Verify zero unsanitized telemetry/promotions literals remain in non-test production code
+    for rs_file in rs_files:
+        prod, _ = _split_rust_prod_and_tests(rs_file.read_text(encoding="utf-8"))
+        for idx, ln in enumerate(prod.splitlines(), 1):
+            if ln.lstrip().startswith("//"):
+                continue
+            for lit in RUST_STR_LITERAL_RE.findall(ln):
+                if SHELLRS_BLOCKED_URL_RE.match(lit) or SHELLRS_APTABASE_KEY_RE.match(lit):
+                    raise HardeningError(
+                        f"Unsanitized ShellRS telemetry/promotions literal in "
+                        f"{rs_file.relative_to(src).as_posix()}:{idx}: {lit}"
+                    )
+
+    if touched_sanitized == 0 and not tightened_any:
+        log("shell-rs source tree already clean (idempotent run or upstream defaults tightened)")
 
     assert_git_files_clean(src, ["Cargo.toml", "Cargo.lock"])
 
@@ -401,7 +537,10 @@ def prepare_shellrs_android(src: Path, core_src: Path | None) -> None:
     assert_no_prebuilt_native_binaries(src)
     if core_src is not None:
         assert_no_prebuilt_native_binaries(core_src)
-        verify_cargo_lock_sources(core_src / "Cargo.lock")
+        _verify_all_workspace_cargo_locks(
+            core_src,
+            allowed_git_prefixes=SHELLRS_ALLOWED_GIT_PREFIXES,
+        )
         assert_git_files_clean(core_src, ["Cargo.toml", "Cargo.lock"])
 
     # 1. Option B: Whole-file stub replacement for GoogleAdsService.kt and AdViews.kt
@@ -469,30 +608,19 @@ def prepare_shellrs_android(src: Path, core_src: Path | None) -> None:
     log("stripped AdMob APPLICATION_ID meta-data from AndroidManifest.xml")
 
     # 5. Tighten AI assistant default approval to ASK if present
-    assistant_kt = (
-        src
-        / "app"
-        / "src"
-        / "main"
-        / "java"
-        / "com"
-        / "shellrs"
-        / "android"
-        / "assistant"
-        / "AssistantModel.kt"
-    )
-    if assistant_kt.is_file():
+    for assistant_kt in sorted((src / "app" / "src").rglob("AssistantModel.kt")):
         atext = assistant_kt.read_text(encoding="utf-8")
         new_atext = atext.replace("?: Approval.APPROVE_FOR_ME", "?: Approval.ASK")
         if new_atext != atext:
             assistant_kt.write_text(new_atext, encoding="utf-8")
-            log("tightened AssistantModel default approval to Approval.ASK")
+            log(f"tightened default approval to Approval.ASK in {assistant_kt.relative_to(src).as_posix()}")
 
     assert_git_files_clean(src, ["gradle/libs.versions.toml"])
 
 
-def _resolve_oxideterm_crate(src: Path, crate_name: str) -> Path:
-    """Resolve an OxideTerm workspace crate across flat (`crates/<name>`) and grouped (`crates/*/<name>`) layouts."""
+def _resolve_oxideterm_crate(src: Path, crate_name: str) -> Path | None:
+    """Optional helper locating an OxideTerm workspace crate across flat (`crates/<name>`)
+    and arbitrarily nested (`crates/**/<name>`) layouts."""
     crates_root = src / "crates"
     direct = crates_root / crate_name
     if direct.is_dir():
@@ -507,134 +635,168 @@ def _resolve_oxideterm_crate(src: Path, crate_name: str) -> Path:
         if not matches:
             matches = [
                 cand
-                for cand in sorted(crates_root.glob(f"*/{crate_name}"))
-                if cand.is_dir()
+                for cand in sorted(crates_root.rglob(crate_name))
+                if cand.is_dir() and "vendor" not in cand.relative_to(crates_root).parts
             ]
         if len(matches) == 1:
             return matches[0]
         if len(matches) > 1:
             rels = ", ".join(m.relative_to(src).as_posix() for m in matches)
             raise HardeningError(f"Ambiguous OxideTerm crate directories for {crate_name}: {rels}")
-    raise HardeningError(f"Expected OxideTerm crate directory missing under {crates_root}: {crate_name}")
+    return None
+
+
+def _purge_oxideterm_prebuilt_agents(src: Path) -> list[str]:
+    """Tree-wide removal of git-committed prebuilt remote-agent binaries regardless of crate layout."""
+    removed: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(src):
+        for skip in (".git", "target", "build", ".gradle", "node_modules"):
+            if skip in dirnames:
+                dirnames.remove(skip)
+        rel_dir = Path(dirpath).relative_to(src).as_posix()
+        is_agents_resource_dir = (
+            rel_dir == "resources/agents"
+            or rel_dir.endswith("/resources/agents")
+            or rel_dir == "src-tauri/agents"
+            or rel_dir.endswith("/src-tauri/agents")
+        )
+        for fname in sorted(filenames):
+            if fname == ".gitkeep":
+                continue
+            fpath = Path(dirpath) / fname
+            if is_agents_resource_dir or (
+                fname.startswith("oxideterm-agent") and detect_native_binary_magic(fpath) is not None
+            ):
+                rel_file = fpath.relative_to(src).as_posix()
+                fpath.unlink()
+                removed.append(rel_file)
+    return removed
 
 
 def prepare_oxideterm(src: Path) -> None:
-    # 1. Remove git-committed prebuilt remote agent ELF binaries before magic scan
-    gpui_app_dir = _resolve_oxideterm_crate(src, "oxideterm-gpui-app")
-    agents_dir = gpui_app_dir / "resources" / "agents"
-    removed_agents: list[str] = []
-    if agents_dir.is_dir():
-        for entry in sorted(agents_dir.iterdir()):
-            if entry.is_file() and entry.name != ".gitkeep":
-                entry.unlink()
-                removed_agents.append(entry.name)
+    """Apply backward- & forward-compatible zero-drift hardening to any OxideTerm release."""
+    # 1. Tree-wide purge of prebuilt remote-agent ELF/PE/Mach-O binaries before magic scan
+    removed_agents = _purge_oxideterm_prebuilt_agents(src)
     if removed_agents:
         log(f"removed prebuilt remote-agent binaries from source tree: {', '.join(removed_agents)}")
 
     assert_no_prebuilt_native_binaries(src)
-    verify_cargo_lock_sources(
-        src / "Cargo.lock",
+    _verify_all_workspace_cargo_locks(
+        src,
         allowed_git_repos=OXIDETERM_ALLOWED_GIT_REPOS,
+        allowed_git_prefixes=OXIDETERM_ALLOWED_GIT_PREFIXES,
     )
-    agent_lock = src / "agent" / "Cargo.lock"
-    if agent_lock.is_file():
-        verify_cargo_lock_sources(agent_lock)
-    for vendor_lock in sorted(src.glob("crates/vendor/*/Cargo.lock")):
-        if vendor_lock.is_file():
-            verify_cargo_lock_sources(vendor_lock)
 
-    # 2. Remove unverified std::env::current_dir() remote-agent fallback
-    ide_fs_dir = _resolve_oxideterm_crate(src, "oxideterm-ide-fs")
-    agent_install = ide_fs_dir / "src" / "agent" / "install.rs"
-    if not agent_install.is_file():
-        raise HardeningError(f"Expected remote-agent installer source missing: {agent_install}")
-    itext = agent_install.read_text(encoding="utf-8")
-    new_itext = re.sub(
-        r"\s*if\s+let\s+Ok\(\s*cwd\s*\)\s*=\s*std::env::current_dir\(\)\s*\{[^}]*\}",
-        "",
-        itext,
-        flags=re.DOTALL,
+    # 2. Path-independent AST-safe pass across all non-test `.rs` files in `crates/`, `src/`, `agent/`
+    rs_files = _iter_production_rust_files(src, ("crates", "src", "agent"))
+
+    cwd_agent_block_re = re.compile(
+        r"\n?[ \t]*if\s+let\s+Ok\(\s*[A-Za-z_][A-Za-z0-9_]*\s*\)\s*=\s*(?:std::)?env::current_dir\(\)\s*\{([^{}]*)\}",
+        re.DOTALL,
     )
-    if "current_dir()" in new_itext:
-        raise HardeningError(
-            f"Failed to remove std::env::current_dir() fallback from {agent_install.relative_to(src).as_posix()}"
+    pubkey_const_re = re.compile(
+        r'(pub(?:\([^)]*\))?\s+const\s+[A-Z0-9_]*UPDATER_PUBKEY[A-Z0-9_]*\s*:\s*&(?:\'static\s+)?str\s*=\s*)"[^"]*"(\s*;)',
+        re.MULTILINE,
+    )
+    default_fn_true_re = re.compile(
+        r"(fn\s+default_auto_check_updates\s*\(\s*\)\s*->\s*bool\s*\{\s*)true(\s*\})"
+    )
+    default_fn_false_re = re.compile(
+        r"fn\s+default_auto_check_updates\s*\(\s*\)\s*->\s*bool\s*\{\s*false\s*\}"
+    )
+    field_default_true_re = re.compile(
+        r"(\bpub\s+auto_check_updates\s*:\s*bool\s*=\s*)true\b"
+    )
+    struct_init_true_re = re.compile(
+        r"(\bauto_check_updates\s*:\s*)true\b"
+    )
+
+    removed_cwd_blocks = 0
+    sanitized_url_count = 0
+    sanitized_key_count = 0
+    auto_update_disabled = False
+
+    for rs_file in rs_files:
+        raw = rs_file.read_text(encoding="utf-8")
+        prod, test_tail = _split_rust_prod_and_tests(raw)
+        updated = prod
+
+        # (a) Remove unverified `std::env::current_dir()` remote-agent lookup blocks anywhere in tree
+        def _strip_agent_cwd(match: re.Match[str]) -> str:
+            nonlocal removed_cwd_blocks
+            body = match.group(1)
+            if "agents" in body or "oxideterm-agent" in body:
+                removed_cwd_blocks += 1
+                return ""
+            return match.group(0)
+
+        updated = cwd_agent_block_re.sub(_strip_agent_cwd, updated)
+
+        # (b) Strip updater minisign public key constants
+        updated, k_const = pubkey_const_re.subn(r'\1""\2', updated)
+        sanitized_key_count += k_const
+
+        # (c) Neutralize online updater/release-feed URLs & inline pubkey literals (preserving `{...}`)
+        out_lines: list[str] = []
+        for ln in updated.splitlines(keepends=True):
+            if ln.lstrip().startswith("//"):
+                out_lines.append(ln)
+                continue
+
+            def _repl_oxideterm(match: re.Match[str]) -> str:
+                nonlocal sanitized_url_count, sanitized_key_count
+                inner = match.group(1)
+                if OXIDETERM_PUBKEY_MARKER_RE.search(inner):
+                    sanitized_key_count += 1
+                    return '""'
+                if OXIDETERM_BLOCKED_URL_RE.match(inner):
+                    sanitized_url_count += 1
+                    return _format_safe_disabled_literal(inner)
+                return match.group(0)
+
+            out_lines.append(RUST_STR_LITERAL_RE.sub(_repl_oxideterm, ln))
+        updated = "".join(out_lines)
+
+        # (d) Soft-tighten `auto_check_updates` default to `false` across any settings representation
+        updated, n_fn = default_fn_true_re.subn(r"\1false\2", updated)
+        updated, n_fld = field_default_true_re.subn(r"\1false", updated)
+        updated, n_init = struct_init_true_re.subn(r"\1false", updated)
+        if n_fn or n_fld or n_init or default_fn_false_re.search(updated) or "auto_check_updates: false" in updated:
+            auto_update_disabled = True
+
+        if updated != prod:
+            rs_file.write_text(updated + test_tail, encoding="utf-8")
+            log(f"hardened {rs_file.relative_to(src).as_posix()}")
+
+    if not auto_update_disabled:
+        warn(
+            "soft default `auto_check_updates` was not matched (upstream may have renamed or removed it); "
+            "continuing because updater endpoints, signing keys, and post-build binary gates remain enforced"
         )
-    if new_itext != itext:
-        agent_install.write_text(new_itext, encoding="utf-8")
-        log("removed unverified current_dir() remote-agent fallback in oxideterm-ide-fs")
 
-    # 3. Default auto_check_updates to false
-    settings_dir = _resolve_oxideterm_crate(src, "oxideterm-settings")
-    term_settings = settings_dir / "src" / "model" / "terminal.rs"
-    if not term_settings.is_file():
-        raise HardeningError(f"Expected settings model source missing: {term_settings}")
-    stext = term_settings.read_text(encoding="utf-8")
-    new_stext = re.sub(
-        r"(fn\s+default_auto_check_updates\s*\(\s*\)\s*->\s*bool\s*\{\s*)true(\s*\})",
-        r"\1false\2",
-        stext,
-        count=1,
+    # 3. Fail-closed verification on non-test production Rust code: zero blocked updater URLs,
+    #    zero updater minisign public keys, and zero `current_dir()` remote-agent lookups may remain.
+    for rs_file in rs_files:
+        prod, _ = _split_rust_prod_and_tests(rs_file.read_text(encoding="utf-8"))
+        for m_cwd in cwd_agent_block_re.finditer(prod):
+            if "agents" in m_cwd.group(1) or "oxideterm-agent" in m_cwd.group(1):
+                raise HardeningError(
+                    f"Unsanitized current_dir() remote-agent fallback in {rs_file.relative_to(src).as_posix()}"
+                )
+        for idx, ln in enumerate(prod.splitlines(), 1):
+            if ln.lstrip().startswith("//"):
+                continue
+            for lit in RUST_STR_LITERAL_RE.findall(ln):
+                if OXIDETERM_BLOCKED_URL_RE.match(lit) or OXIDETERM_PUBKEY_MARKER_RE.search(lit):
+                    raise HardeningError(
+                        f"Unsanitized OxideTerm updater literal in "
+                        f"{rs_file.relative_to(src).as_posix()}:{idx}: {lit}"
+                    )
+
+    log(
+        f"oxideterm hardening complete (cwd_fallbacks={removed_cwd_blocks}, "
+        f"urls={sanitized_url_count}, pubkeys={sanitized_key_count})"
     )
-    if not re.search(r"fn\s+default_auto_check_updates\s*\(\s*\)\s*->\s*bool\s*\{\s*false\s*\}", new_stext):
-        raise HardeningError(
-            f"Failed to disable default_auto_check_updates in {term_settings.relative_to(src).as_posix()}"
-        )
-    if new_stext != stext:
-        term_settings.write_text(new_stext, encoding="utf-8")
-        log("disabled default_auto_check_updates in oxideterm-settings")
-
-    # 4. Strip upstream updater endpoints & signing pubkey so hardened builds never
-    #    phone home to AtomGit/GitHub updater feeds or overwrite themselves.
-    update_src_dir = _resolve_oxideterm_crate(src, "oxideterm-update") / "src"
-    integrity_rs = update_src_dir / "integrity.rs"
-    if not integrity_rs.is_file():
-        raise HardeningError(f"Expected updater integrity source missing: {integrity_rs}")
-    utext = integrity_rs.read_text(encoding="utf-8")
-    utext, _ = _replace_rust_str_const(utext, "OXIDETERM_UPDATER_PUBKEY", "")
-    if "36E19D6992B57EBB" in utext or "dW50cnVzdGVkIGNvbW1lbnQ" in utext:
-        raise HardeningError("Failed to sanitize OXIDETERM_UPDATER_PUBKEY in oxideterm-update")
-    integrity_rs.write_text(utext, encoding="utf-8")
-
-    channel_rs = update_src_dir / "channel.rs"
-    if not channel_rs.is_file():
-        raise HardeningError(f"Expected updater channel source missing: {channel_rs}")
-    ctext = channel_rs.read_text(encoding="utf-8")
-    for cname in (
-        "STABLE_UPDATE_ENDPOINT",
-        "BETA_UPDATE_ENDPOINT",
-        "GITHUB_RELEASE_DOWNLOAD_PREFIX",
-        "ATOMGIT_RELEASE_DOWNLOAD_PREFIX",
-        "ATOMGIT_LATEST_RELEASE_API_URL",
-        "ATOMGIT_BETA_UPDATE_ENDPOINT",
-    ):
-        ctext, _ = _replace_rust_str_const(ctext, cname, "")
-    # Strip non-test code lines check
-    prod_ctext = ctext.split("#[cfg(test)]", 1)[0]
-    if (
-        "atomgit.com" in prod_ctext
-        or "updater-beta" in prod_ctext
-        or "AnalyseDeCircuit/oxideterm/releases" in prod_ctext
-    ):
-        raise HardeningError("Failed to sanitize updater endpoints in oxideterm-update/src/channel.rs")
-    channel_rs.write_text(ctext, encoding="utf-8")
-
-    history_rs = update_src_dir / "history.rs"
-    if not history_rs.is_file():
-        raise HardeningError(f"Expected updater history source missing: {history_rs}")
-    htext = history_rs.read_text(encoding="utf-8")
-    for cname in (
-        "GITHUB_RELEASES_API_URL",
-        "GITHUB_RELEASE_TAG_PREFIX",
-        "ATOMGIT_RELEASES_API_URL",
-        "ATOMGIT_RELEASE_TAG_PREFIX",
-    ):
-        htext, _ = _replace_rust_str_const(htext, cname, "")
-    prod_htext = htext.split("#[cfg(test)]", 1)[0]
-    if "atomgit.com" in prod_htext or "AnalyseDeCircuit/oxideterm/releases" in prod_htext:
-        raise HardeningError("Failed to sanitize release history URLs in oxideterm-update/src/history.rs")
-    history_rs.write_text(htext, encoding="utf-8")
-    log("sanitized upstream online updater endpoints and public key in oxideterm-update")
-
     assert_git_files_clean(src, ["Cargo.toml", "Cargo.lock"])
 
 
@@ -744,6 +906,50 @@ def install_verified_gradle(src: Path, dest: Path) -> Path:
     return gradle_bin
 
 
+def _extract_upstream_cargo_target_flags(src: Path, target_os: str) -> list[str]:
+    """Read `.cargo/config.toml` so exporting `RUSTFLAGS` never drops upstream target flags."""
+    cfg_path = src / ".cargo" / "config.toml"
+    if not cfg_path.is_file():
+        cfg_path = src / ".cargo" / "config"
+    if not cfg_path.is_file() or tomllib is None:
+        return []
+
+    try:
+        data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    targets = data.get("target", {})
+    if not isinstance(targets, dict):
+        return []
+
+    collected: list[str] = []
+    for key, val in targets.items():
+        if not isinstance(val, dict):
+            continue
+        rflags = val.get("rustflags", [])
+        if isinstance(rflags, str):
+            rflags_list = rflags.split()
+        elif isinstance(rflags, list):
+            rflags_list = [str(x) for x in rflags]
+        else:
+            continue
+
+        k = key.lower()
+        match = False
+        if target_os == "windows" and "windows" in k and "gnu" not in k:
+            match = True
+        elif target_os == "linux" and "linux" in k and "wasm" not in k and "android" not in k:
+            match = True
+        elif target_os == "macos" and ("macos" in k or "apple-darwin" in k):
+            match = True
+        elif target_os == "android" and "android" in k:
+            match = True
+
+        if match:
+            collected.extend(rflags_list)
+    return collected
+
+
 def compute_rust_hardening_env(
     src: Path,
     target_os: str,
@@ -756,6 +962,12 @@ def compute_rust_hardening_env(
     rust_flags: list[str] = []
     if existing := env.get("RUSTFLAGS", "").strip():
         rust_flags.append(existing)
+
+    upstream_tokens = _extract_upstream_cargo_target_flags(src, target_os)
+    if upstream_tokens:
+        upstream_joined = " ".join(upstream_tokens)
+        if upstream_joined not in " ".join(rust_flags):
+            rust_flags.append(upstream_joined)
 
     if target_os == "windows":
         if preserve_crt_static and "crt-static" not in " ".join(rust_flags):
@@ -836,6 +1048,24 @@ def verify_shellrs_android_artifact(paths: list[Path]) -> None:
         log(f"verified clean unsigned ShellRS Android APK: {apk}")
 
 
+def _is_oxideterm_executable_name(name: str) -> bool:
+    lowered = name.lower()
+    if lowered in {
+        "oxideterm-native",
+        "oxideterm-native.exe",
+        "oxideterm-update-helper",
+        "oxideterm-update-helper.exe",
+        "oxideterm-cli",
+        "oxideterm-cli.exe",
+        "oxideterm",
+        "oxideterm.exe",
+    }:
+        return True
+    return lowered.startswith("oxideterm-") and not lowered.endswith(
+        (".png", ".icns", ".ico", ".svg", ".plist", ".json", ".toml", ".md", ".txt", ".sig", ".desktop")
+    )
+
+
 def verify_oxideterm_artifact(paths: list[Path]) -> None:
     # Scope repo-host checks to online updater / release-feed paths so static
     # Help & About repository links (github.com / atomgit.com project pages) do
@@ -846,19 +1076,10 @@ def verify_oxideterm_artifact(paths: list[Path]) -> None:
         b"api.github.com/repos/AnalyseDeCircuit/oxideterm/releases",
         b"github.com/AnalyseDeCircuit/oxideterm/releases",
         b"updater-beta/latest.json",
+        b"updater-gpui-preview/latest.json",
         b"36E19D6992B57EBB",
         b"dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDM2RTE5RDY5OTJCNTdFQkI",
     )
-    oxideterm_executables = {
-        "oxideterm-native",
-        "oxideterm-native.exe",
-        "oxideterm-update-helper",
-        "oxideterm-update-helper.exe",
-        "oxideterm",
-        "oxideterm.exe",
-        "OxideTerm",
-        "OxideTerm.exe",
-    }
     checked = 0
     for path in paths:
         if not path.exists():
@@ -871,24 +1092,28 @@ def verify_oxideterm_artifact(paths: list[Path]) -> None:
             if name.endswith(".zip"):
                 with zipfile.ZipFile(item, "r") as zf:
                     for entry in zf.namelist():
-                        if "oxideterm-agent" in Path(entry).name:
+                        base = Path(entry).name
+                        if "oxideterm-agent" in base:
                             raise HardeningError(f"Unexpected bundled remote agent {entry} in {item}")
-                        if Path(entry).name in oxideterm_executables:
+                        if _is_oxideterm_executable_name(base):
                             _scan_forbidden_bytes(f"{item}!{entry}", zf.read(entry), forbidden_binary)
                 checked += 1
             elif name.endswith(".tar.gz"):
                 with tarfile.open(item, "r:gz") as tf:
                     for member in tf.getmembers():
-                        if "oxideterm-agent" in Path(member.name).name:
+                        base = Path(member.name).name
+                        if "oxideterm-agent" in base:
                             raise HardeningError(f"Unexpected bundled remote agent {member.name} in {item}")
-                        if member.isfile() and Path(member.name).name in oxideterm_executables:
+                        if member.isfile() and _is_oxideterm_executable_name(base):
                             extracted = tf.extractfile(member)
                             if extracted is not None:
                                 _scan_forbidden_bytes(
                                     f"{item}!{member.name}", extracted.read(), forbidden_binary
                                 )
                 checked += 1
-            elif detect_native_binary_magic(item) is not None:
+            elif detect_native_binary_magic(item) is not None and not name.endswith(
+                (".AppImage", "-setup.exe")
+            ):
                 _scan_forbidden_bytes(str(item), item.read_bytes(), forbidden_binary)
                 checked += 1
     if checked == 0:

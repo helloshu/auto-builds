@@ -33,6 +33,9 @@ class HardenSshClientsTests(unittest.TestCase):
             root = Path(td)
             (root / "src").mkdir()
             (root / "src/lib.rs").write_text("pub fn ok() {}\n", encoding="utf-8")
+            # Benign test fixtures under fixtures/ are ignored
+            (root / "tests/fixtures").mkdir(parents=True)
+            (root / "tests/fixtures/sample.elf").write_bytes(b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 32)
             mod.assert_no_prebuilt_native_binaries(root)
 
             elf = root / "src/sneaky"
@@ -52,7 +55,7 @@ class HardenSshClientsTests(unittest.TestCase):
             with self.assertRaises(mod.HardeningError):
                 mod.assert_no_prebuilt_native_binaries(root)
 
-    def test_verify_cargo_lock_sources_gates(self) -> None:
+    def test_verify_cargo_lock_sources_gates_and_prefix_allowlist(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             lock = Path(td) / "Cargo.lock"
             lock.write_text(
@@ -73,22 +76,25 @@ checksum = "{SAMPLE_SHA256}"
             )
             mod.verify_cargo_lock_sources(lock)
 
-            # Unauthorized git repo fails closed
-            lock.write_text(
-                f"""\
+            # Unauthorized git repo (including lookalike owner prefix) fails closed
+            for bad_owner in ("evil", "AnalyseDeCircuit-evil"):
+                lock.write_text(
+                    f"""\
 version = 4
 
 [[package]]
 name = "russh"
 version = "0.66.1"
-source = "git+https://github.com/evil/russh?rev={SAMPLE_GIT_SHA}#{SAMPLE_GIT_SHA}"
+source = "git+https://github.com/{bad_owner}/russh?rev={SAMPLE_GIT_SHA}#{SAMPLE_GIT_SHA}"
 """,
-                encoding="utf-8",
-            )
-            with self.assertRaises(mod.HardeningError):
-                mod.verify_cargo_lock_sources(
-                    lock, allowed_git_repos=mod.OXIDETERM_ALLOWED_GIT_REPOS
+                    encoding="utf-8",
                 )
+                with self.assertRaises(mod.HardeningError):
+                    mod.verify_cargo_lock_sources(
+                        lock,
+                        allowed_git_repos=mod.OXIDETERM_ALLOWED_GIT_REPOS,
+                        allowed_git_prefixes=mod.OXIDETERM_ALLOWED_GIT_PREFIXES,
+                    )
 
             # Allowlisted git repo without 40-hex commit fails closed
             lock.write_text(
@@ -104,23 +110,27 @@ source = "git+https://github.com/AnalyseDeCircuit/russh?branch=main#not40hex"
             )
             with self.assertRaises(mod.HardeningError):
                 mod.verify_cargo_lock_sources(
-                    lock, allowed_git_repos=mod.OXIDETERM_ALLOWED_GIT_REPOS
+                    lock,
+                    allowed_git_repos=mod.OXIDETERM_ALLOWED_GIT_REPOS,
+                    allowed_git_prefixes=mod.OXIDETERM_ALLOWED_GIT_PREFIXES,
                 )
 
-            # Allowlisted git repo pinned to matching 40-hex commit passes
+            # Future fork under AnalyseDeCircuit/* pinned to matching 40-hex commit passes
             lock.write_text(
                 f"""\
 version = 4
 
 [[package]]
-name = "russh"
-version = "0.66.1"
-source = "git+https://github.com/AnalyseDeCircuit/russh?rev={SAMPLE_GIT_SHA}#{SAMPLE_GIT_SHA}"
+name = "future-fork"
+version = "0.2.0"
+source = "git+https://github.com/AnalyseDeCircuit/future-fork?rev={SAMPLE_GIT_SHA}#{SAMPLE_GIT_SHA}"
 """,
                 encoding="utf-8",
             )
             mod.verify_cargo_lock_sources(
-                lock, allowed_git_repos=mod.OXIDETERM_ALLOWED_GIT_REPOS
+                lock,
+                allowed_git_repos=mod.OXIDETERM_ALLOWED_GIT_REPOS,
+                allowed_git_prefixes=mod.OXIDETERM_ALLOWED_GIT_PREFIXES,
             )
 
     def test_prepare_shell_rs_is_idempotent_and_strips_telemetry_and_promotions(self) -> None:
@@ -184,9 +194,11 @@ impl Default for AnalyticsSettings {
 
             self.assertNotIn("promotions.json", (src / "src/promotion/mod.rs").read_text(encoding="utf-8"))
             self.assertNotIn("A-US-1582708162", (src / "src/analytics/mod.rs").read_text(encoding="utf-8"))
-            prod_model = (src / "src/analytics/model.rs").read_text(encoding="utf-8").split("#[cfg(test)]")[0]
+            full_model = (src / "src/analytics/model.rs").read_text(encoding="utf-8")
+            prod_model, test_model = full_model.split("#[cfg(test)]")
             self.assertNotIn("aptabase.com", prod_model)
             self.assertIn('"US" => None,', prod_model)
+            self.assertIn("https://us.aptabase.com/api/v0/events", test_model)
             self.assertEqual(first_settings, (src / "src/settings/model.rs").read_text(encoding="utf-8"))
             self.assertIn("#[default]\n    Ask,", first_settings)
             self.assertIn("keep_output: false", first_settings)
@@ -263,7 +275,7 @@ dependencies {
                 (src / "app/src/main/AndroidManifest.xml").read_text(encoding="utf-8"),
             )
 
-    def test_prepare_oxideterm_purges_prebuilt_agents_cwd_fallback_and_updater(self) -> None:
+    def test_prepare_oxideterm_legacy_flat_layout_backward_compatible(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             src = Path(td)
             (src / "Cargo.lock").write_text(
@@ -337,115 +349,92 @@ pub const ATOMGIT_RELEASES_API_URL: &str =
                 (upd_dir / "history.rs").read_text(encoding="utf-8"),
             )
 
-    def test_prepare_oxideterm_supports_grouped_crate_layout_and_fails_closed(self) -> None:
+    def test_prepare_oxideterm_grouped_and_future_refactored_layouts(self) -> None:
+        """Verify backward & forward compatibility across v2.5.6+ grouped crates AND
+        future refactors (renamed crates, merged files, format! URLs, removed CWD fallback)."""
         with tempfile.TemporaryDirectory() as td:
             src = Path(td)
             (src / "Cargo.lock").write_text(
-                f'[[package]]\nname = "russh"\nversion = "0.66.1"\nsource = "git+https://github.com/AnalyseDeCircuit/russh?rev={SAMPLE_GIT_SHA}#{SAMPLE_GIT_SHA}"\n',
+                f'[[package]]\nname = "new-ssh"\nversion = "0.1.0"\nsource = "git+https://github.com/AnalyseDeCircuit/new-ssh?rev={SAMPLE_GIT_SHA}#{SAMPLE_GIT_SHA}"\n',
                 encoding="utf-8",
             )
-            vendor_lock = src / "crates/vendor/alacritty-terminal/Cargo.lock"
+            vendor_lock = src / "crates/vendor/russh-sftp/Cargo.lock"
             vendor_lock.parent.mkdir(parents=True)
             vendor_lock.write_text(
                 f'[[package]]\nname = "vte"\nversion = "0.15.0"\nsource = "{mod.CRATES_IO_SOURCE}"\nchecksum = "{SAMPLE_SHA256}"\n',
                 encoding="utf-8",
             )
 
-            app_crate = src / "crates/app/oxideterm-gpui-app"
-            agents = app_crate / "resources/agents"
-            agents.mkdir(parents=True)
-            (app_crate / "Cargo.toml").write_text('[package]\nname = "oxideterm-gpui-app"\n', encoding="utf-8")
-            (agents / ".gitkeep").write_text("", encoding="utf-8")
-            (agents / "oxideterm-agent-aarch64-linux-musl").write_bytes(b"\x7fELF" + b"\x00" * 32)
-            (agents / "oxideterm-agent-x86_64-linux-musl").write_bytes(b"\x7fELF" + b"\x00" * 32)
+            # Relocated 3-level nested crate with prebuilt agent ELF
+            nested_agents = src / "crates/runtime/shell/agent-bundle/resources/agents"
+            nested_agents.mkdir(parents=True)
+            (nested_agents / ".gitkeep").write_text("", encoding="utf-8")
+            (nested_agents / "oxideterm-agent-aarch64-linux-musl").write_bytes(b"\x7fELF" + b"\x00" * 32)
 
-            ide_crate = src / "crates/editor/oxideterm-ide-fs"
-            install_rs = ide_crate / "src/agent/install.rs"
-            install_rs.parent.mkdir(parents=True)
-            (ide_crate / "Cargo.toml").write_text('[package]\nname = "oxideterm-ide-fs"\n', encoding="utf-8")
-            install_rs.write_text(
+            # Static Help & About links in UI crate MUST remain untouched, while
+            # unrelated current_dir() calls in CLI crate MUST also remain untouched.
+            about_rs = src / "crates/ui/about/src/links.rs"
+            about_rs.parent.mkdir(parents=True)
+            about_original = (
+                'pub const HELP_GITHUB_URL: &str = "https://github.com/AnalyseDeCircuit/oxideterm";\n'
+                'pub const HELP_ATOMGIT_URL: &str = "https://atomgit.com/AnalyseDeCircuit/oxideterm";\n'
+            )
+            about_rs.write_text(about_original, encoding="utf-8")
+
+            cli_rs = src / "crates/app/oxideterm-cli/src/main.rs"
+            cli_rs.parent.mkdir(parents=True)
+            cli_original = (
+                "pub fn workdir() {\n"
+                "    if let Ok(cwd) = std::env::current_dir() {\n"
+                '        println!("{}", cwd.display());\n'
+                "    }\n"
+                "}\n"
+            )
+            cli_rs.write_text(cli_original, encoding="utf-8")
+
+            # Consolidated future updater crate with renamed files, new preview channel,
+            # format! URL templates with placeholders, and trailing #[cfg(test)] mod tests.
+            future_upd = src / "crates/core/self-updater/src/endpoints.rs"
+            future_upd.parent.mkdir(parents=True)
+            future_upd.write_text(
                 """\
-fn fallback_agent_resource_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        dirs.push(cwd.join("crates/app/oxideterm-gpui-app/resources/agents"));
-        dirs.push(cwd.join("legacy/src-tauri/agents"));
-    }
-    dirs
+pub const SIGNING_UPDATER_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IDM2RTE5RDY5OTJCNTdFQkI=";
+pub const PREVIEW_FEED: &str =
+    "https://github.com/AnalyseDeCircuit/oxideterm/releases/download/updater-gpui-preview/latest.json";
+
+#[cfg(test)]
+fn inline_test_helper() -> usize { 42 }
+
+pub fn build_feed_url(page: u32, per_page: u32) -> String {
+    format!("https://api.atomgit.com/api/v5/repos/AnalyseDeCircuit/oxideterm/releases?page={page}&per_page={}", per_page)
+}
+
+#[cfg(test)]
+mod tests {
+    const TEST_FEED: &str = "https://api.github.com/repos/AnalyseDeCircuit/oxideterm/releases";
 }
 """,
                 encoding="utf-8",
             )
 
-            settings_crate = src / "crates/settings/oxideterm-settings"
-            term_rs = settings_crate / "src/model/terminal.rs"
-            term_rs.parent.mkdir(parents=True)
-            (settings_crate / "Cargo.toml").write_text('[package]\nname = "oxideterm-settings"\n', encoding="utf-8")
-            term_rs.write_text("fn default_auto_check_updates() -> bool {\n    true\n}\n", encoding="utf-8")
-
-            upd_crate = src / "crates/app/oxideterm-update"
-            upd_dir = upd_crate / "src"
-            upd_dir.mkdir(parents=True)
-            (upd_crate / "Cargo.toml").write_text('[package]\nname = "oxideterm-update"\n', encoding="utf-8")
-            (upd_dir / "integrity.rs").write_text(
-                'pub const OXIDETERM_UPDATER_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IDM2RTE5RDY5OTJCNTdFQkI=";\n',
-                encoding="utf-8",
-            )
-            (upd_dir / "channel.rs").write_text(
-                """\
-pub const STABLE_UPDATE_ENDPOINT: &str =
-    "https://github.com/AnalyseDeCircuit/oxideterm/releases/latest/download/latest.json";
-pub const BETA_UPDATE_ENDPOINT: &str =
-    "https://github.com/AnalyseDeCircuit/oxideterm/releases/download/updater-beta/latest.json";
-pub const GITHUB_RELEASE_DOWNLOAD_PREFIX: &str =
-    "https://github.com/AnalyseDeCircuit/oxideterm/releases/download/";
-pub const ATOMGIT_RELEASE_DOWNLOAD_PREFIX: &str =
-    "https://atomgit.com/AnalyseDeCircuit/oxideterm/releases/download/";
-pub const ATOMGIT_LATEST_RELEASE_API_URL: &str =
-    "https://api.atomgit.com/api/v5/repos/AnalyseDeCircuit/oxideterm/releases/latest";
-pub const ATOMGIT_BETA_UPDATE_ENDPOINT: &str =
-    "https://atomgit.com/AnalyseDeCircuit/oxideterm/releases/download/updater-beta/latest.json";
-""",
-                encoding="utf-8",
-            )
-            (upd_dir / "history.rs").write_text(
-                """\
-pub const GITHUB_RELEASES_API_URL: &str =
-    "https://api.github.com/repos/AnalyseDeCircuit/oxideterm/releases";
-pub const GITHUB_RELEASE_TAG_PREFIX: &str =
-    "https://github.com/AnalyseDeCircuit/oxideterm/releases/tag/";
-pub const ATOMGIT_RELEASES_API_URL: &str =
-    "https://api.atomgit.com/api/v5/repos/AnalyseDeCircuit/oxideterm/releases";
-pub const ATOMGIT_RELEASE_TAG_PREFIX: &str =
-    "https://atomgit.com/AnalyseDeCircuit/oxideterm/releases/tag/";
-""",
-                encoding="utf-8",
-            )
-
             mod.prepare_oxideterm(src)
-            mod.prepare_oxideterm(src)  # idempotent across grouped layout
+            mod.prepare_oxideterm(src)  # idempotent even without install.rs or terminal.rs!
 
-            self.assertFalse((agents / "oxideterm-agent-aarch64-linux-musl").exists())
-            self.assertFalse((agents / "oxideterm-agent-x86_64-linux-musl").exists())
-            self.assertTrue((agents / ".gitkeep").exists())
-            self.assertNotIn("current_dir()", install_rs.read_text(encoding="utf-8"))
-            self.assertIn("false", term_rs.read_text(encoding="utf-8"))
-            self.assertNotIn("36E19D6992B57EBB", (upd_dir / "integrity.rs").read_text(encoding="utf-8"))
-            self.assertNotIn("dW50cnVzdGVkIGNvbW1lbnQ", (upd_dir / "integrity.rs").read_text(encoding="utf-8"))
-            self.assertNotIn("atomgit.com", (upd_dir / "channel.rs").read_text(encoding="utf-8"))
-            self.assertNotIn(
-                "AnalyseDeCircuit/oxideterm/releases",
-                (upd_dir / "channel.rs").read_text(encoding="utf-8"),
-            )
-            self.assertNotIn(
-                "AnalyseDeCircuit/oxideterm/releases",
-                (upd_dir / "history.rs").read_text(encoding="utf-8"),
-            )
+            self.assertFalse((nested_agents / "oxideterm-agent-aarch64-linux-musl").exists())
+            self.assertTrue((nested_agents / ".gitkeep").exists())
+            self.assertEqual(about_rs.read_text(encoding="utf-8"), about_original)
+            self.assertEqual(cli_rs.read_text(encoding="utf-8"), cli_original)
 
-            # Fail closed if a required hardening source file moves or disappears
-            (upd_dir / "channel.rs").unlink()
-            with self.assertRaises(mod.HardeningError):
-                mod.prepare_oxideterm(src)
+            upd_after = future_upd.read_text(encoding="utf-8")
+            prod_part, test_part = upd_after.split("#[cfg(test)]\nmod tests")
+            self.assertNotIn("36E19D6992B57EBB", prod_part)
+            self.assertNotIn("dW50cnVzdGVkIGNvbW1lbnQ", prod_part)
+            self.assertNotIn("updater-gpui-preview", prod_part)
+            self.assertNotIn("api.atomgit.com", prod_part)
+            # Both `{page}` and `{}` format placeholders must be preserved for rustc!
+            self.assertIn('format!("/disabled-endpoint/{page}/{}", per_page)', prod_part)
+            # Trailing unit test module remains untouched
+            self.assertIn("https://api.github.com/repos/AnalyseDeCircuit/oxideterm/releases", test_part)
 
     def test_install_verified_gradle_validates_host_sha256_and_zip_slip(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -480,12 +469,18 @@ pub const ATOMGIT_RELEASE_TAG_PREFIX: &str =
                 gradle_bin = mod.install_verified_gradle(src, dest)
                 self.assertTrue(gradle_bin.is_file())
 
-    def test_rust_env_and_artifact_verifiers(self) -> None:
+    def test_rust_env_preserves_cargo_config_and_artifact_verifiers(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
+            (root / ".cargo").mkdir()
+            (root / ".cargo/config.toml").write_text(
+                '[target."cfg(target_os = \\"windows\\")"]\nrustflags = ["-C", "link-arg=/STACK:8388608"]\n',
+                encoding="utf-8",
+            )
             win_env = mod.compute_rust_hardening_env(
                 root, "windows", preserve_crt_static=True, existing_env={"CARGO_HOME": "/c/cargo"}
             )
+            self.assertIn("/STACK:8388608", win_env["RUSTFLAGS"])
             self.assertIn("+crt-static", win_env["RUSTFLAGS"])
             self.assertIn("control-flow-guard=checks", win_env["RUSTFLAGS"])
             self.assertNotIn("CFLAGS", win_env)
@@ -508,7 +503,7 @@ pub const ATOMGIT_RELEASE_TAG_PREFIX: &str =
 
             # OxideTerm archive verification: static Help & About repo links are
             # allowed, while online updater / release-feed endpoints remain forbidden.
-            tar_path = root / "OxideTerm_2.5.3_linux_x64_portable.tar.gz"
+            tar_path = root / "OxideTerm_2.5.7_linux_x64_portable.tar.gz"
             with tarfile.open(tar_path, "w:gz") as tf:
                 payload = (
                     b"\x7fELFclean-oxideterm\x00"
@@ -523,6 +518,7 @@ pub const ATOMGIT_RELEASE_TAG_PREFIX: &str =
             for leaked_url in (
                 b"https://atomgit.com/AnalyseDeCircuit/oxideterm/releases/download/",
                 b"https://github.com/AnalyseDeCircuit/oxideterm/releases/latest/download/latest.json",
+                b"https://github.com/AnalyseDeCircuit/oxideterm/releases/download/updater-gpui-preview/latest.json",
                 b"https://api.atomgit.com/api/v5/repos/AnalyseDeCircuit/oxideterm/releases",
                 b"https://api.github.com/repos/AnalyseDeCircuit/oxideterm/releases",
             ):
