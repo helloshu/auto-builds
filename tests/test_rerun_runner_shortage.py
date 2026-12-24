@@ -768,6 +768,253 @@ class RerunRunnerShortageTests(unittest.TestCase):
         self.assertFalse(decision.should_rerun)
         self.assertIn("superseded", decision.reason)
 
+    def test_transient_release_unicorn_html_triggers_rerun_failed_jobs(self) -> None:
+        repo = "helloshu/auto-builds"
+        run = {
+            "id": 51470337670,
+            "name": "DSH Go Auto Build",
+            "workflow_id": 3003,
+            "status": "completed",
+            "conclusion": "failure",
+            "event": "schedule",
+            "head_branch": "main",
+            "run_attempt": 1,
+            "created_at": "2026-12-24T00:09:55Z",
+            "head_repository": {"full_name": repo},
+        }
+        jobs = [
+            {
+                "id": 159057615888,
+                "name": "Check Version",
+                "status": "completed",
+                "conclusion": "success",
+                "runner_id": 1001,
+                "runner_name": "GitHub Actions 1001",
+                "steps": [{"name": "Compare version with upstream", "conclusion": "success"}],
+            },
+            {
+                "id": 159057710434,
+                "name": "Build Android APKs (arm64 + x64)",
+                "status": "completed",
+                "conclusion": "success",
+                "runner_id": 1002,
+                "runner_name": "GitHub Actions 1002",
+                "steps": [{"name": "Upload Android signing inputs", "conclusion": "success"}],
+            },
+            {
+                "id": 159071781138,
+                "name": "Sign Android APKs in isolated job",
+                "status": "completed",
+                "conclusion": "success",
+                "runner_id": 1003,
+                "runner_name": "GitHub Actions 1003",
+                "steps": [{"name": "Upload signed Android artifacts", "conclusion": "success"}],
+            },
+            {
+                "id": 159072231681,
+                "name": "Create GitHub Release",
+                "status": "completed",
+                "conclusion": "failure",
+                "runner_id": 1004,
+                "runner_name": "GitHub Actions 1004",
+                "steps": [
+                    {"name": "Download signed Android artifacts", "conclusion": "success"},
+                    {"name": "Download source archive", "conclusion": "success"},
+                    {"name": "Verify complete artifact manifest", "conclusion": "success"},
+                    {"name": "Generate SHA256 checksums", "conclusion": "success"},
+                    {"name": "Attest release artifacts", "conclusion": "success"},
+                    {"name": "Create GitHub Release", "conclusion": "failure"},
+                    {"name": "Complete job", "conclusion": "success"},
+                ],
+            },
+        ]
+        unicorn_html = (
+            "<!DOCTYPE html>\r\n"
+            "<html>\r\n"
+            "  <head>\r\n"
+            "    <title>Unicorn! &middot; GitHub</title>\r\n"
+            "    <style>body { font-weight: 200; width: 600px; }</style>\r\n"
+            "  </head>\r\n"
+            "  <body><div class=\"container\"><img width=\"200\" src=\"data:image/png;base64,iVBORw0KGgo=\"></div></body>\r\n"
+            "</html>"
+        )
+        client = FakeGitHubClient(
+            {
+                "repos/helloshu/auto-builds/actions/workflows/3003/runs?per_page=15&branch=main": {
+                    "workflow_runs": [run]
+                },
+                "repos/helloshu/auto-builds/actions/runs/51470337670/attempts/1/jobs?per_page=100&page=1": {
+                    "total_count": len(jobs),
+                    "jobs": jobs,
+                },
+                "repos/helloshu/auto-builds/check-runs/159072231681/annotations": [
+                    {
+                        "annotation_level": "warning",
+                        "message": "Node.js 20 is deprecated.",
+                    },
+                    {
+                        "annotation_level": "failure",
+                        "message": unicorn_html,
+                    },
+                ],
+            }
+        )
+
+        decision = mod.evaluate_run(client, repo, run, max_attempts=3)
+        self.assertTrue(decision.should_rerun)
+        self.assertEqual(
+            decision.endpoint,
+            "repos/helloshu/auto-builds/actions/runs/51470337670/rerun-failed-jobs",
+        )
+        self.assertEqual(len(decision.starved_jobs), 1)
+        self.assertEqual(decision.starved_jobs[0].job_id, 159072231681)
+        self.assertIn("Unicorn", decision.starved_jobs[0].annotation)
+        self.assertLess(len(decision.starved_jobs[0].annotation), 120)
+        self.assertIn("transient release publish failed job(s)", decision.reason)
+
+    def test_transient_release_5xx_and_socket_errors_trigger_rerun_failed_jobs(self) -> None:
+        repo = "helloshu/auto-builds"
+        transient_messages = [
+            "Failed to upload release asset dsh-go-2.3.3-source.tar.gz. received status code 502\nBad Gateway",
+            "Request failed with status 503 Service Unavailable",
+            "TypeError: fetch failed: UND_ERR_SOCKET: other side closed",
+            "Failed to finalize release (429) Too Many Requests",
+        ]
+        for idx, message in enumerate(transient_messages, start=1):
+            run_id = 51500 + idx
+            job_id = 1950 + idx
+            run = {
+                "id": run_id,
+                "name": "DSH Go Auto Build",
+                "workflow_id": 3003,
+                "status": "completed",
+                "conclusion": "failure",
+                "event": "schedule",
+                "head_branch": "main",
+                "run_attempt": 1,
+                "created_at": "2026-12-24T01:00:00Z",
+                "head_repository": {"full_name": repo},
+            }
+            jobs = [
+                {
+                    "id": job_id,
+                    "name": "Create GitHub Release",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "runner_id": 25,
+                    "runner_name": "GitHub Actions 25",
+                    "steps": [{"name": "Create GitHub Release", "conclusion": "failure"}],
+                }
+            ]
+            client = FakeGitHubClient(
+                {
+                    "repos/helloshu/auto-builds/actions/workflows/3003/runs?per_page=15&branch=main": {
+                        "workflow_runs": [run]
+                    },
+                    f"repos/helloshu/auto-builds/actions/runs/{run_id}/attempts/1/jobs?per_page=100&page=1": {
+                        "total_count": 1,
+                        "jobs": jobs,
+                    },
+                    f"repos/helloshu/auto-builds/check-runs/{job_id}/annotations": [
+                        {"annotation_level": "failure", "message": message}
+                    ],
+                }
+            )
+            with self.subTest(message=message):
+                decision = mod.evaluate_run(client, repo, run, max_attempts=3)
+                self.assertTrue(decision.should_rerun)
+                self.assertEqual(
+                    decision.endpoint,
+                    f"repos/helloshu/auto-builds/actions/runs/{run_id}/rerun-failed-jobs",
+                )
+
+    def test_non_transient_release_errors_are_not_rerun(self) -> None:
+        repo = "helloshu/auto-builds"
+        non_transient_cases = [
+            [{"annotation_level": "failure", "message": "⚠️  Pattern 'artifacts/**/*' does not match any files."}],
+            [{"annotation_level": "failure", "message": "Validation Failed: already_exists (422)"}],
+            [{"annotation_level": "failure", "message": "SHA-256 mismatch for release asset 123 (app.apk)"}],
+            [{"annotation_level": "failure", "message": "Resource not accessible by integration (403)"}],
+            [
+                {
+                    "annotation_level": "failure",
+                    "message": "Release 495432880 is missing uploaded asset IDs 931388759 after refresh. Verify the inventory before rerunning.",
+                }
+            ],
+            [
+                {
+                    "annotation_level": "failure",
+                    "message": "Tag creation for dsh-go-v2.3.3 is blocked by repository rules.",
+                }
+            ],
+            [
+                {"annotation_level": "failure", "message": "HTTP 422 Validation Failed"},
+                {"annotation_level": "failure", "message": "502 Bad Gateway"},
+            ],
+        ]
+        for idx, annotations in enumerate(non_transient_cases, start=1):
+            run_id = 51600 + idx
+            job_id = 2050 + idx
+            run = {
+                "id": run_id,
+                "name": "DSH Go Auto Build",
+                "workflow_id": 3003,
+                "status": "completed",
+                "conclusion": "failure",
+                "event": "schedule",
+                "head_branch": "main",
+                "run_attempt": 1,
+                "created_at": "2026-12-24T01:30:00Z",
+                "head_repository": {"full_name": repo},
+            }
+            jobs = [
+                {
+                    "id": job_id,
+                    "name": "Create GitHub Release",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "runner_id": 26,
+                    "runner_name": "GitHub Actions 26",
+                    "steps": [{"name": "Create GitHub Release", "conclusion": "failure"}],
+                }
+            ]
+            client = FakeGitHubClient(
+                {
+                    "repos/helloshu/auto-builds/actions/workflows/3003/runs?per_page=15&branch=main": {
+                        "workflow_runs": [run]
+                    },
+                    f"repos/helloshu/auto-builds/actions/runs/{run_id}/attempts/1/jobs?per_page=100&page=1": {
+                        "total_count": 1,
+                        "jobs": jobs,
+                    },
+                    f"repos/helloshu/auto-builds/check-runs/{job_id}/annotations": annotations,
+                }
+            )
+            with self.subTest(annotations=annotations):
+                decision = mod.evaluate_run(client, repo, run, max_attempts=3)
+                self.assertFalse(decision.should_rerun)
+
+    def test_all_workflow_release_steps_are_recognized(self) -> None:
+        for path in sorted((REPO_ROOT / ".github/workflows").glob("build-*.yml")):
+            lines = path.read_text(encoding="utf-8").splitlines()
+            for idx, line in enumerate(lines):
+                if "softprops/action-gh-release@" not in line:
+                    continue
+                if re.match(r"^\s*-\s*uses:", line):
+                    action_ref = line.split("uses:", 1)[1].split("#", 1)[0].strip()
+                    step_name = f"Run {action_ref}"
+                else:
+                    step_name = ""
+                    for back in range(idx - 1, max(-1, idx - 5), -1):
+                        m = re.match(r"^\s*-\s*name:\s*(.+?)\s*$", lines[back])
+                        if m:
+                            step_name = m.group(1).strip().strip("'\"")
+                            break
+                self.assertTrue(
+                    mod.is_release_publish_step_name(step_name),
+                    f"Unrecognized release step name {step_name!r} in {path.name}:{idx + 1}",
+                )
+
     def test_urllib_client_retries_remote_disconnected_on_get(self) -> None:
         client = mod.UrllibGitHubClient("test-token")
         calls = 0

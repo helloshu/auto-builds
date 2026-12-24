@@ -587,13 +587,14 @@ jobs:
           subject-path: artifacts/**/*
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           tag_name: ${{ needs.check-version.outputs.release_tag }}
           target_commitish: ${{ github.ref_name }}
           name: DSH Go ${{ needs.check-version.outputs.upstream_tag }}
           draft: false
           prerelease: false
+          preserve_order: true
           fail_on_unmatched_files: true
           body: |
             Automated unmodified build of [ccch1mneyyy/dsh-Go ${{ needs.check-version.outputs.upstream_tag }}](https://github.com/ccch1mneyyy/dsh-Go/releases/tag/${{ needs.check-version.outputs.upstream_tag }}) by [@ccch1mneyyy](https://github.com/ccch1mneyyy).

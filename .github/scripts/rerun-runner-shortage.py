@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Automatically detect and rerun GitHub Actions runs broken by transient infrastructure errors.
 
-Covers three transient GitHub Actions / Sigstore infrastructure failure classes:
+Covers four transient GitHub Actions / Sigstore infrastructure failure classes:
 1. Hosted-runner starvation: GitHub-hosted macOS (and occasionally Linux/Windows) runners
    intermittently cancel queued jobs after ~15 minutes before any step starts, recording
    `steps: []`, `runner_id: 0`, and check-run annotation:
@@ -13,6 +13,12 @@ Covers three transient GitHub Actions / Sigstore infrastructure failure classes:
    artifact upload/download steps:
    e.g. "Failed to CreateArtifact: Failed to make request after 5 attempts: Request timeout:
    /twirp/github.actions.results.api.v1.ArtifactService/CreateArtifact".
+4. GitHub Releases API / asset upload transient 5xx / Unicorn HTML / 429 / network errors in
+   `Create GitHub Release` (`softprops/action-gh-release`):
+   e.g. GitHub upload gateway returning an HTML 5xx `<title>Unicorn! &middot; GitHub</title>`
+   page while uploading a large release asset. Because `action-gh-release` publishes via a
+   draft-first flow, the failed run leaves an unpublished draft release that `rerun-failed-jobs`
+   safely reuses, replaces/completes assets on, and finalizes.
 
 When all other jobs either succeeded, were skipped, or only failed in the downstream
 partial-matrix enforcement gate (`sign-and-publish`), this script triggers:
@@ -95,6 +101,99 @@ TRANSIENT_ARTIFACT_PATTERNS = (
     "service unavailable",
     "bad gateway",
     "gateway timeout",
+)
+TRANSIENT_RELEASE_STEP_NAMES = frozenset(
+    {
+        "Create GitHub Release",
+        "Publish GitHub Release",
+        "Create Release",
+    }
+)
+TRANSIENT_RELEASE_NON_RETRYABLE_PATTERNS = (
+    "non-retryable",
+    "does not match any files",
+    "does not include a valid file",
+    "duplicate",
+    "sha-256 mismatch",
+    "invalid release asset",
+    "invalid upload receipt",
+    "incomplete upload",
+    "unexpected end of file",
+    "not a regular file",
+    "immutable",
+    "refusing to delete",
+    "release id changed",
+    "missing uploaded asset ids",
+    "blocked by repository rules",
+    "requires a tag",
+    "resource not accessible",
+    "bad credentials",
+    "validation failed",
+    "already_exists",
+    "(400)",
+    "(401)",
+    "(403)",
+    "(404)",
+    "(409)",
+    "(422)",
+    "status code 400",
+    "status code 401",
+    "status code 403",
+    "status code 404",
+    "status code 409",
+    "status code 422",
+    "http 400",
+    "http 401",
+    "http 403",
+    "http 404",
+    "http 409",
+    "http 422",
+)
+TRANSIENT_RELEASE_UNICORN_PATTERNS = (
+    "<title>unicorn!",
+    "unicorn! &middot; github",
+)
+TRANSIENT_RELEASE_PATTERNS = (
+    *TRANSIENT_RELEASE_UNICORN_PATTERNS,
+    "internal server error",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+    "too many requests",
+    "received status code 500",
+    "received status code 502",
+    "received status code 503",
+    "received status code 504",
+    "received status code 429",
+    "(500)",
+    "(502)",
+    "(503)",
+    "(504)",
+    "(429)",
+    "http 500",
+    "http 502",
+    "http 503",
+    "http 504",
+    "http 429",
+    "status 500",
+    "status 502",
+    "status 503",
+    "status 504",
+    "status 429",
+    "request timeout",
+    "etimedout",
+    "econnreset",
+    "epipe",
+    "socket hang up",
+    "other side closed",
+    "und_err_socket",
+    "und_err_body_timeout",
+    "und_err_headers_timeout",
+    "fetch failed",
+    "networkerror",
+    "enotfound",
+    "eai_again",
+    "premature close",
 )
 DOWNSTREAM_MATRIX_GATE_STEPS = frozenset(
     {
@@ -268,6 +367,53 @@ def match_transient_artifact_annotation(annotations: list[dict[str, Any]]) -> st
     return ""
 
 
+def is_release_publish_step_name(name: str) -> bool:
+    """Return True if a step name corresponds to a softprops/action-gh-release publish step."""
+    stripped = name.strip()
+    if stripped in TRANSIENT_RELEASE_STEP_NAMES:
+        return True
+    return stripped.lower().startswith("run softprops/action-gh-release@")
+
+
+def is_transient_release_step_failure(job: dict[str, Any]) -> bool:
+    """Return True if the job failed solely in a GitHub Release publish step."""
+    if job.get("conclusion") != "failure":
+        return False
+    steps = job.get("steps") or []
+    if not steps:
+        return False
+    failed_steps = [
+        str(s.get("name") or "")
+        for s in steps
+        if s.get("conclusion") in ("failure", "cancelled")
+    ]
+    return bool(failed_steps) and all(is_release_publish_step_name(name) for name in failed_steps)
+
+
+def match_transient_release_annotation(annotations: list[dict[str, Any]]) -> str:
+    failure_messages: list[str] = []
+    for item in annotations:
+        level = str(item.get("annotation_level") or "failure").strip().lower()
+        if level != "failure":
+            continue
+        message = str(item.get("message") or "").strip()
+        if not message:
+            continue
+        lowered = message.lower()
+        if any(pat in lowered for pat in TRANSIENT_RELEASE_NON_RETRYABLE_PATTERNS):
+            return ""
+        failure_messages.append(message)
+
+    for message in failure_messages:
+        lowered = message.lower()
+        if any(pat in lowered for pat in TRANSIENT_RELEASE_UNICORN_PATTERNS):
+            return "GitHub 5xx Unicorn HTML error page (<title>Unicorn! &middot; GitHub</title>)"
+        if any(pat in lowered for pat in TRANSIENT_RELEASE_PATTERNS):
+            compact = " ".join(message.split())
+            return compact if len(compact) <= 300 else f"{compact[:297]}..."
+    return ""
+
+
 def is_zero_step_unassigned_job(job: dict[str, Any]) -> bool:
     if job.get("conclusion") not in ("cancelled", "failure"):
         return False
@@ -409,6 +555,7 @@ def evaluate_run(
     has_starvation = False
     has_transient_attestation = False
     has_transient_artifact = False
+    has_transient_release = False
     for job in jobs:
         job_id = int(job["id"])
         if is_zero_step_unassigned_job(job):
@@ -445,6 +592,18 @@ def evaluate_run(
                     )
                     recoverable_ids.add(job_id)
                     has_transient_artifact = True
+            continue
+
+        if is_transient_release_step_failure(job):
+            annotations = client.get_json(f"repos/{repo}/check-runs/{job_id}/annotations")
+            if isinstance(annotations, list):
+                matched_msg = match_transient_release_annotation(annotations)
+                if matched_msg:
+                    starved.append(
+                        StarvedJob(job_id=job_id, name=str(job.get("name") or job_id), annotation=matched_msg)
+                    )
+                    recoverable_ids.add(job_id)
+                    has_transient_release = True
 
     if not starved:
         return EvaluationDecision(
@@ -453,7 +612,10 @@ def evaluate_run(
             attempt,
             False,
             "",
-            "no 0-step hosted-runner starvation, transient attestation, or transient artifact transfer error annotation found",
+            (
+                "no 0-step hosted-runner starvation, transient attestation, "
+                "transient artifact transfer, or transient release publish error annotation found"
+            ),
         )
 
     unrelated_failures: list[str] = []
@@ -491,6 +653,8 @@ def evaluate_run(
         failure_classes.append("transient attestation failed")
     if has_transient_artifact:
         failure_classes.append("transient artifact transfer failed")
+    if has_transient_release:
+        failure_classes.append("transient release publish failed")
     failure_desc = f"{' / '.join(failure_classes)} job(s)"
     reason = (
         f"detected {len(starved)} {failure_desc}; "
