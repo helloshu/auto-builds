@@ -1,0 +1,366 @@
+name: ReZygisk Auto Build & Release
+
+on:
+  schedule:
+    - cron: '35 21 * * *' # 每天北京时间 05:35，避开整点高峰与其他工作流分钟数
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '可选：强制编译指定的上游 Tag (例: v1.0.0)'
+        required: false
+        default: ''
+      expected_sha:
+        description: '可选：强制校验上游 40 位 Commit SHA'
+        required: false
+        default: ''
+      force:
+        description: '即使对应 Release 已存在也强制重新编译'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-rezygisk-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check-version:
+    name: Check Version
+    runs-on: ubuntu-24.04
+    outputs:
+      has_new_version: ${{ steps.compare.outputs.has_new_version }}
+      app_id: ${{ steps.compare.outputs.app_id }}
+      upstream_tag: ${{ steps.compare.outputs.upstream_tag }}
+      upstream_sha: ${{ steps.compare.outputs.upstream_sha }}
+      version_label: ${{ steps.compare.outputs.version_label }}
+      release_tag: ${{ steps.compare.outputs.release_tag }}
+      is_prerelease: ${{ steps.compare.outputs.is_prerelease }}
+    steps:
+      - name: Compare version with upstream
+        id: compare
+        shell: bash
+        env:
+          APP_ID: rezygisk
+          UPSTREAM_REPO: PerformanC/ReZygisk
+          INPUT_TAG: ${{ inputs.tag }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          FORCE_BUILD: ${{ inputs.force }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG_RE='^v[0-9]+(\.[0-9]+){1,2}(-[0-9A-Za-z.-]+)?$'
+
+          if [ -n "$INPUT_TAG" ]; then
+            UPSTREAM_TAG="${INPUT_TAG#refs/tags/}"
+          else
+            RELEASES_FILE=$(mktemp)
+            TAGS_FILE=$(mktemp)
+            trap 'rm -f "$RELEASES_FILE" "$TAGS_FILE"' EXIT
+            gh api --paginate "repos/${UPSTREAM_REPO}/releases?per_page=100" \
+              --jq '.[] | {tag_name, draft, prerelease}' > "$RELEASES_FILE"
+            gh api --paginate "repos/${UPSTREAM_REPO}/tags?per_page=100" \
+              --jq '.[].name' > "$TAGS_FILE"
+
+            UPSTREAM_TAG=$(python3 - "$RELEASES_FILE" "$TAGS_FILE" <<'PY'
+          import json
+          from pathlib import Path
+          import re
+          import sys
+
+          pat = re.compile(r"^v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$")
+
+          def semver_key(tag: str):
+              m = pat.match(tag)
+              if not m:
+                  return None
+              major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+              pre = m.group(4)
+              if pre is None:
+                  return (major, minor, patch, 1, ())
+              parts = [(0, int(p)) if p.isdigit() else (1, p) for p in pre.split(".")]
+              return (major, minor, patch, 0, tuple(parts))
+
+          rels = [json.loads(l) for l in Path(sys.argv[1]).read_text().splitlines() if l.strip()]
+          stable = []
+          for r in rels:
+              if r.get("draft"):
+                  continue
+              t = r.get("tag_name") or ""
+              k = semver_key(t)
+              if k is not None and k[3] == 1 and not r.get("prerelease"):
+                  stable.append((k, t))
+
+          if not stable:
+              for t in Path(sys.argv[2]).read_text().splitlines():
+                  t = t.strip()
+                  k = semver_key(t)
+                  if k is not None and k[3] == 1:
+                      stable.append((k, t))
+
+          if not stable:
+              sys.exit(1)
+          stable.sort(key=lambda x: x[0])
+          print(stable[-1][1])
+          PY
+            )
+          fi
+
+          if [ -z "$UPSTREAM_TAG" ] || ! git check-ref-format "refs/tags/${UPSTREAM_TAG}"; then
+            echo "::error::无法获取有效的上游标签: ${UPSTREAM_TAG:-<empty>}"
+            exit 1
+          fi
+          if ! [[ "$UPSTREAM_TAG" =~ $TAG_RE ]]; then
+            echo "::error::上游标签 ${UPSTREAM_TAG} 不符合版本格式"
+            exit 1
+          fi
+
+          ENCODED_UPSTREAM_TAG=$(jq -rn --arg value "$UPSTREAM_TAG" '$value | @uri')
+          UPSTREAM_SHA=$(gh api "repos/${UPSTREAM_REPO}/commits/${ENCODED_UPSTREAM_TAG}" --jq '.sha')
+          if ! [[ "$UPSTREAM_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::无法将 ${UPSTREAM_TAG} 解析为 40 位固定提交 SHA"
+            exit 1
+          fi
+          if [ -n "$EXPECTED_SHA" ] && [ "$UPSTREAM_SHA" != "$EXPECTED_SHA" ]; then
+            echo "::error::上游提交 SHA 不匹配: 预期 ${EXPECTED_SHA}，实际 ${UPSTREAM_SHA}"
+            exit 1
+          fi
+
+          IS_PRERELEASE="false"
+          if [[ "$UPSTREAM_TAG" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+
+          VERSION_LABEL="${UPSTREAM_TAG#v}"
+          RELEASE_TAG="${APP_ID}-${UPSTREAM_TAG}"
+          {
+            echo "app_id=$APP_ID"
+            echo "upstream_tag=$UPSTREAM_TAG"
+            echo "upstream_sha=$UPSTREAM_SHA"
+            echo "version_label=$VERSION_LABEL"
+            echo "release_tag=$RELEASE_TAG"
+            echo "is_prerelease=$IS_PRERELEASE"
+          } >> "$GITHUB_OUTPUT"
+
+          if [ -n "$INPUT_TAG" ] || [ "$FORCE_BUILD" = "true" ]; then
+            echo "has_new_version=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          ENCODED_RELEASE_TAG=$(jq -rn --arg value "$RELEASE_TAG" '$value | @uri')
+          STATUS=$(curl -sS --retry 2 --retry-delay 5 -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H 'Accept: application/vnd.github+json' \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${ENCODED_RELEASE_TAG}")
+          case "$STATUS" in
+            200) echo "has_new_version=false" >> "$GITHUB_OUTPUT" ;;
+            404) echo "has_new_version=true" >> "$GITHUB_OUTPUT" ;;
+            *)
+              echo "::error::检查 ${RELEASE_TAG} 时 GitHub API 返回 HTTP ${STATUS}"
+              exit 1
+              ;;
+          esac
+
+  source-archive:
+    name: Archive clean upstream source
+    needs: check-version
+    if: needs.check-version.outputs.has_new_version == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout immutable upstream commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: PerformanC/ReZygisk
+          ref: ${{ needs.check-version.outputs.upstream_sha }}
+          path: app-src
+          persist-credentials: false
+
+      - name: Create source archive including submodules
+        shell: bash
+        env:
+          VERSION: ${{ needs.check-version.outputs.version_label }}
+        run: |
+          set -euo pipefail
+          SRC_NAME="rezygisk-${VERSION}-source"
+          git -C app-src submodule update --init --recursive --depth 1
+
+          TMP_TAR=$(mktemp -d)
+          trap 'rm -rf "$TMP_TAR"' EXIT
+          git -C app-src archive --format=tar --prefix="${SRC_NAME}/" HEAD > "$TMP_TAR/root.tar"
+
+          git -C app-src submodule foreach --quiet --recursive '
+            rel="${displaypath}"
+            sub_tar="'"$TMP_TAR"'/$(echo "$rel" | tr "/" "_").tar"
+            git archive --format=tar --prefix="'"$SRC_NAME"'/${rel}/" HEAD > "$sub_tar"
+            tar --concatenate --file="'"$TMP_TAR"'/root.tar" "$sub_tar"
+          '
+
+          mkdir -p source-assets
+          gzip -n -9 < "$TMP_TAR/root.tar" > "source-assets/${SRC_NAME}.tar.gz"
+          gzip -t "source-assets/${SRC_NAME}.tar.gz"
+          test -s "source-assets/${SRC_NAME}.tar.gz"
+
+      - name: Upload source archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: source-rezygisk
+          path: source-assets/*.tar.gz
+          if-no-files-found: error
+          retention-days: 5
+
+  build-module:
+    name: Build ReZygisk Native Module (arm64/arm/x86/x86_64)
+    needs: check-version
+    if: needs.check-version.outputs.has_new_version == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout immutable upstream commit with history
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: PerformanC/ReZygisk
+          ref: ${{ needs.check-version.outputs.upstream_sha }}
+          path: app-src
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout verification scripts from auto-builds
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          path: auto-builds
+          persist-credentials: false
+
+      - name: Setup Android SDK & NDK r29
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+        with:
+          packages: platform-tools
+
+      - name: Install NDK and build release Zygisk module
+        shell: bash
+        env:
+          VERSION: ${{ needs.check-version.outputs.version_label }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends python3-cryptography zip
+
+          git -C app-src submodule update --init --recursive
+
+          NDK_VER=$(sed -nE 's/^NDK_VERSION[[:space:]]*\?=[[:space:]]*([^[:space:]]+).*/\1/p' app-src/common.mk | head -n 1)
+          NDK_VER="${NDK_VER:-29.0.13113456}"
+          bash auto-builds/.github/scripts/install-android-sdk.sh "ndk;${NDK_VER}"
+          NDK_PATH="${ANDROID_HOME}/ndk/${NDK_VER}"
+          test -d "$NDK_PATH"
+
+          # Verify zero prebuilt ELF/SO binaries exist prior to compilation
+          python3 auto-builds/.github/scripts/harden-android-root-stack.py --help >/dev/null
+          if find app-src -not -path '*/.git*' -type f \( -name '*.so' -o -name '*.a' -o -name '*.ko' \) | grep -q .; then
+            echo "::error::ReZygisk 源码树中发现预期外的预编译二进制"
+            exit 1
+          fi
+
+          make -C app-src release -j"$(nproc)" NDK_PATH="$NDK_PATH"
+
+          ZIP_OUT=$(find app-src/build/out -maxdepth 1 -type f -name 'ReZygisk-*-release.zip' | head -n 1)
+          test -s "$ZIP_OUT"
+          python3 auto-builds/.github/scripts/harden-android-root-stack.py verify-artifact \
+            --target rezygisk "$ZIP_OUT"
+
+          mkdir -p release-assets
+          cp "$ZIP_OUT" "release-assets/ReZygisk-${VERSION}-module.zip"
+
+      - name: Upload module zip
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-rezygisk-module
+          path: release-assets/*.zip
+          if-no-files-found: error
+          retention-days: 5
+
+  create-release:
+    name: Create GitHub Release
+    needs: [check-version, source-archive, build-module]
+    if: needs.check-version.outputs.has_new_version == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download module artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Download clean source archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+          pattern: source-*
+          merge-multiple: true
+
+      - name: Verify complete artifact manifest
+        shell: bash
+        env:
+          VERSION: ${{ needs.check-version.outputs.version_label }}
+        run: |
+          set -euo pipefail
+          EXPECTED=(
+            "ReZygisk-${VERSION}-module.zip"
+            "rezygisk-${VERSION}-source.tar.gz"
+          )
+          for name in "${EXPECTED[@]}"; do
+            COUNT=$(find artifacts -type f -name "$name" | wc -l)
+            if [ "$COUNT" -ne 1 ]; then
+              echo "::error::产物 $name 的数量应为 1，实际为 $COUNT"
+              exit 1
+            fi
+          done
+          ACTUAL_COUNT=$(find artifacts -type f | wc -l)
+          if [ "$ACTUAL_COUNT" -ne "${#EXPECTED[@]}" ]; then
+            echo "::error::发现未列入清单的产物；预期 ${#EXPECTED[@]} 个，实际 $ACTUAL_COUNT 个"
+            find artifacts -type f -print
+            exit 1
+          fi
+
+      - name: Generate SHA256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          CHECKSUM_FILE=$(mktemp)
+          cd artifacts
+          find . -type f ! -name SHA256SUMS -print0 \
+            | sort -z \
+            | xargs -0 sha256sum \
+            | sed 's#  \./#  #' > "$CHECKSUM_FILE"
+          mv "$CHECKSUM_FILE" SHA256SUMS
+          test -s SHA256SUMS
+
+      - name: Attest release artifacts
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: artifacts/**/*
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
+        with:
+          tag_name: ${{ needs.check-version.outputs.release_tag }}
+          target_commitish: ${{ github.ref_name }}
+          name: ReZygisk ${{ needs.check-version.outputs.upstream_tag }}
+          draft: false
+          prerelease: ${{ needs.check-version.outputs.is_prerelease == 'true' }}
+          fail_on_unmatched_files: true
+          body: |
+            Automated pure-C NDK build of [PerformanC/ReZygisk ${{ needs.check-version.outputs.upstream_tag }}](https://github.com/PerformanC/ReZygisk/releases/tag/${{ needs.check-version.outputs.upstream_tag }}).
+
+            Upstream commit: `${{ needs.check-version.outputs.upstream_sha }}`
+            - Built from pure C sources (`loader` + `zygiskd`, arm64-v8a / armeabi-v7a / x86 / x86_64) with official Android NDK and `-fstack-protector-strong -D_FORTIFY_SOURCE=2`.
+            - Per-file `.sha256` integrity manifests verified inside `ReZygisk-${{ needs.check-version.outputs.version_label }}-module.zip`; outer `SHA256SUMS` and GitHub build provenance are attached.
+          files: artifacts/**/*
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
