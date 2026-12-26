@@ -624,7 +624,8 @@ def verify_vector_zip(zip_path: Path) -> None:
         for req in (
             "module.prop",
             "customize.sh",
-            "verify.sh",
+            "service.sh",
+            "daemon",
             "manager.apk",
             "daemon.apk",
             "framework/vector.dex",

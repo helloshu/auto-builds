@@ -189,7 +189,8 @@ class HardenAndroidRootStackTests(unittest.TestCase):
             files = {
                 "module.prop": b"id=vector_zygisk\n",
                 "customize.sh": b"echo hi\n",
-                "verify.sh": b"echo ver\n",
+                "service.sh": b"echo svc\n",
+                "daemon": b"#!/system/bin/sh\n",
                 "manager.apk": b"unsigned-mgr",
                 "daemon.apk": b"unsigned-dmn",
                 "framework/vector.dex": b"dex\n035\x00",
