@@ -491,7 +491,7 @@ jobs:
           cp lkm-inputs/aarch64/android15-6.6_kernelsu.ko "release-lkm-assets/KernelSU-${VERSION}-android15-6.6-kernelsu.ko"
           (cd lkm-inputs/aarch64 && zip -q -9 "${GITHUB_WORKSPACE}/release-lkm-assets/KernelSU-${VERSION}-lkm-aarch64.zip" ./*_kernelsu.ko)
 
-      - name: Upload stripped ksud binaries for isolated APK repack
+      - name: Upload stripped ksud signing input
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ksud-build-input-kernelsu
@@ -499,7 +499,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      - name: Upload standalone LKM release assets
+      - name: Upload standalone LKM release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-kernelsu-lkm
@@ -599,7 +599,7 @@ jobs:
           mkdir -p ../../manager-build-input
           cp "$APK" "../../manager-build-input/KernelSU-Manager-${VERSION}-input.apk"
 
-      - name: Upload Manager APK for isolated repack & signing
+      - name: Upload Manager APK signing input
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: manager-build-input-kernelsu
@@ -637,13 +637,13 @@ jobs:
           set -euo pipefail
           bash auto-builds/.github/scripts/install-android-sdk.sh 'build-tools;37.0.0'
 
-      - name: Download Manager APK input
+      - name: Download Manager APK signing input
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: manager-build-input-kernelsu
           path: manager-input
 
-      - name: Download stripped ksud binaries
+      - name: Download stripped ksud signing input
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ksud-build-input-kernelsu
@@ -725,7 +725,7 @@ jobs:
           fi
           test -s "$OUT_APK"
 
-      - name: Upload signed KernelSU Manager APK
+      - name: Upload signed KernelSU Manager APK artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-kernelsu-apk
@@ -743,7 +743,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - name: Download signed APK & LKM release assets
+      - name: Download signed APK & LKM release artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts

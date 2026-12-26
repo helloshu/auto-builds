@@ -420,7 +420,7 @@ jobs:
           mkdir -p android-build-input
           cp "$B/unsigned.apk" "android-build-input/Oplus-Multi-Root-${VERSION}-android-unsigned.apk"
 
-      - name: Upload unsigned APK for isolated signing
+      - name: Upload unsigned APK signing input
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-build-input-oplus-multi-root
@@ -458,7 +458,7 @@ jobs:
           set -euo pipefail
           bash auto-builds/.github/scripts/install-android-sdk.sh 'build-tools;35.0.0'
 
-      - name: Download unsigned APK
+      - name: Download unsigned APK signing input
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: android-build-input-oplus-multi-root
@@ -495,7 +495,7 @@ jobs:
             "${EXTRA_ARGS[@]}"
           test -s "$OUTPUT"
 
-      - name: Upload signed APK
+      - name: Upload signed APK artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-oplus-multi-root-apk
@@ -513,7 +513,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - name: Download signed APK
+      - name: Download signed APK artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts

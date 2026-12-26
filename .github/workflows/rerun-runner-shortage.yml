@@ -14,18 +14,23 @@ on:
       - DSH Go Auto Build
       - FlowZ Auto Build
       - Geranium Auto Build
+      - HookEuicc Auto Build & Release
+      - KernelSU Auto Build & Release
       - LibChecker Auto Build
       - MP Manager Auto Build
       - MuffinStore Auto Build
       - OneDriveGUI Auto Build
+      - Oplus Multi Root Auto Build & Release
       - OPPO Health Export Auto Build
       - Orion Store Auto Build
       - OxideTerm Auto Build & Release
       - OxideTerm Mobile Auto Build & Release
+      - ReZygisk Auto Build & Release
       - Round Sync Auto Build
       - ShellRS Android Auto Build & Release
       - ShellRS Auto Build & Release
       - Shizuku Auto Build
+      - Vector (LSPosed) Auto Build & Release
     types:
       - completed
   workflow_dispatch:
