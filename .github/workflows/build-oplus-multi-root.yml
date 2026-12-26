@@ -310,12 +310,12 @@ jobs:
           unzip -q "$BORINGSSL_DIR/boringssl.aar" -d "$BORINGSSL_DIR/unpacked"
 
           BSSL_INC="$BORINGSSL_DIR/unpacked/prefab/modules/crypto_static/include"
-          BSSL_LIB="$BORINGSSL_DIR/unpacked/prefab/modules/crypto_static/libs/android.arm64-v8a/libcrypto.a"
-          test -f "$BSSL_INC/openssl/curve25519.h"
-          test -s "$BSSL_LIB"
+          BSSL_LIB="$BORINGSSL_DIR/unpacked/prefab/modules/crypto_static/libs/android.arm64-v8a/libcrypto_static.a"
+          test -f "$BSSL_INC/openssl/curve25519.h" || { echo "::error::Missing BoringSSL header: $BSSL_INC/openssl/curve25519.h"; exit 1; }
+          test -s "$BSSL_LIB" || { echo "::error::Missing BoringSSL static library: $BSSL_LIB"; exit 1; }
 
           "$NDK_BIN/aarch64-linux-android31-clang++" \
-            -std=c++17 -shared -fPIC -Os -flto \
+            -std=c++17 -shared -fPIC -Os -flto -static-libstdc++ \
             -Werror=format -fdata-sections -ffunction-sections \
             -fno-exceptions -fno-rtti -fno-threadsafe-statics \
             -fvisibility=hidden -fvisibility-inlines-hidden \
