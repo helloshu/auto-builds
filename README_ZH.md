@@ -26,6 +26,11 @@
 | **OxideTerm** | 安全加固版原生 Rust / GPUI SSH 工作区与终端客户端 (Linux x64/arm64 AppImage/deb/rpm/便携版、Windows x64/arm64 安装版/便携版、macOS arm64/x64 dmg/app/便携版；清除预编译 Agent ELF、移除 CWD 无校验回退与在线更新源) | [AnalyseDeCircuit/oxideterm](https://github.com/AnalyseDeCircuit/oxideterm) | [`build-oxideterm.yml`](.github/workflows/build-oxideterm.yml) | ![OxideTerm Build Status](https://github.com/helloshu/auto-builds/actions/workflows/build-oxideterm.yml/badge.svg) |
 | **OxideTerm Mobile** | Flutter / Rust 原生移动端 SSH、Mosh、Telnet 与 SFTP 客户端 (Android 3 架构签名 APK、iOS arm64 未签名 IPA) | [AnalyseDeCircuit/OxideTerm-mobile](https://github.com/AnalyseDeCircuit/OxideTerm-mobile) | [`build-oxideterm-mobile.yml`](.github/workflows/build-oxideterm-mobile.yml) | ![OxideTerm Mobile Build Status](https://github.com/helloshu/auto-builds/actions/workflows/build-oxideterm-mobile.yml/badge.svg) |
 | **MP Manager** | 双栏 Material Design Android 文件管理器与 APK 逆向/签名工具箱 (Full 完整版, 4 架构通用签名 APK) | [AbdurazaaqMohammed/MP-Manager](https://github.com/AbdurazaaqMohammed/MP-Manager) | [`build-mp-manager.yml`](.github/workflows/build-mp-manager.yml) | ![MP Manager Build Status](https://github.com/helloshu/auto-builds/actions/workflows/build-mp-manager.yml/badge.svg) |
+| **HookEuicc** | 安全加固版 Android LSPosed 模块 — eSIM 特性伪装、激活码拦截与 OMAPI `AccessControlEnforcer` 绕过 (适配 libxposed API 102，官方 SHA-256 校验 Gradle CLI) | [Unicorn369/HookEuicc](https://github.com/Unicorn369/HookEuicc) | [`build-hookeuicc.yml`](.github/workflows/build-hookeuicc.yml) | ![HookEuicc Build Status](https://github.com/helloshu/auto-builds/actions/workflows/build-hookeuicc.yml/badge.svg) |
+| **Oplus Multi Root** | 全源码安全加固版 Android 临时提权与 KernelSU 热加载启动器 (arm64-v8a；清空全部预编译 `.so`/`.ko`/`.aar`，从源码编译 `uhidroot_tool`、`libtimer98260.so` 与 `libadb.so`，保留内置本机无线调试，剥离在线自更新源) | [touchscale/Oplus-Multi-Root](https://github.com/touchscale/Oplus-Multi-Root) | [`build-oplus-multi-root.yml`](.github/workflows/build-oplus-multi-root.yml) | ![Oplus Multi Root Build Status](https://github.com/helloshu/auto-builds/actions/workflows/build-oplus-multi-root.yml/badge.svg) |
+| **ReZygisk** | 纯 C 实现的独立 Zygisk 框架模块，适配 KernelSU 与 Magisk (4 架构模块刷机包) | [PerformanC/ReZygisk](https://github.com/PerformanC/ReZygisk) | [`build-rezygisk.yml`](.github/workflows/build-rezygisk.yml) | ![ReZygisk Build Status](https://github.com/helloshu/auto-builds/actions/workflows/build-rezygisk.yml/badge.svg) |
+| **Vector** | 支持 libxposed API 102 热重载的现代 Zygisk LSPosed 框架 (4 架构 Zygisk 模块包 + 独立管理器 APK，隔离绑定 `SignInfo` 正式证书) | [JingMatrix/Vector](https://github.com/JingMatrix/Vector) | [`build-vector.yml`](.github/workflows/build-vector.yml) | ![Vector Build Status](https://github.com/helloshu/auto-builds/actions/workflows/build-vector.yml/badge.svg) |
+| **KernelSU** | 全栈源码自编译 Android GKI 内核级 Root 方案 (全 KMI `kernelsu.ko` 含 `android15-6.6`、`ksuinit`、`ksud` 及隔离 v2 签名的 Manager APK 端到端绑定自有证书) | [tiann/KernelSU](https://github.com/tiann/KernelSU) | [`build-kernelsu.yml`](.github/workflows/build-kernelsu.yml) | ![KernelSU Build Status](https://github.com/helloshu/auto-builds/actions/workflows/build-kernelsu.yml/badge.svg) |
 
 ---
 
@@ -33,7 +38,7 @@
 
 - **错峰定时触发**：工作流每天错峰检测上游版本，避免 GitHub Actions 整点拥堵。
 - **手动触发**：可以在 GitHub Actions 页面选择具体的工作流手动点击 **Run workflow** 触发构建（可传入 `force` 重新编译或指定 `tag`）。
-- **免漂移安全加固与补丁门禁**：安全加固工作流采用免上下文漂移的构建前常量/空壳净化引擎（`.github/scripts/harden-ssh-clients.py` 配合构建后二进制/DEX 字节流扫描门禁）或 `patches/<应用>/*.patch` 严格 `git apply --check` 校验，且绝不改动上游锁文件（严格 `--locked` / `npm ci`）。
+- **免漂移安全加固与补丁门禁**：安全加固工作流采用免上下文漂移的构建前常量/空壳净化引擎（`.github/scripts/harden-ssh-clients.py` 与 `.github/scripts/harden-android-root-stack.py`，配合预编译二进制清零及构建后二进制/DEX 字节流扫描门禁）或 `patches/<应用>/*.patch` 严格 `git apply --check` 校验，且绝不改动上游锁文件（严格 `--locked` / `npm ci`）。
 - **干净源码归档**：每个 Release 都包含由固定上游提交通过 `git archive` 生成的 `[应用]-[版本]-source.tar.gz`，不会混入构建结果或构建时修改的文件。
 - **发布完整性**：创建 Release 前会核对精确产物清单、生成 `SHA256SUMS`，并发布 GitHub 构建来源证明。
 - **最小权限**：构建 Job 只有只读权限，外部 Checkout 不持久化凭据，只有最终发布 Job 获得写入与证明权限。
