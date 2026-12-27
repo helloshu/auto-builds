@@ -211,6 +211,13 @@ jobs:
       expected_size: ${{ steps.cert.outputs.expected_size }}
       expected_hash: ${{ steps.cert.outputs.expected_hash }}
     steps:
+      - name: Checkout helper scripts from auto-builds
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          path: auto-builds
+          persist-credentials: false
+
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
@@ -224,6 +231,9 @@ jobs:
           KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          CUSTOM_KSU_PACKAGE: ${{ secrets.CUSTOM_KSU_PACKAGE }}
+          CUSTOM_KSU_NAME: ${{ secrets.CUSTOM_KSU_NAME }}
+          CUSTOM_OPLUS_ROOT_PACKAGE: ${{ secrets.CUSTOM_OPLUS_ROOT_PACKAGE }}
         run: |
           set -euo pipefail
           for name in ANDROID_KEYSTORE_BASE64 KEYSTORE_PASS KEY_PASS; do
@@ -232,6 +242,10 @@ jobs:
               exit 1
             fi
           done
+
+          # Validate optional stealth package/label Secrets up front before matrix jobs start
+          python3 auto-builds/.github/scripts/harden-android-root-stack.py resolve-identity --field ksu-package >/dev/null
+          python3 auto-builds/.github/scripts/harden-android-root-stack.py resolve-identity --field ksu-name >/dev/null
 
           TMP_KS=$(mktemp -d)
           trap 'rm -rf "$TMP_KS"' EXIT
@@ -322,12 +336,24 @@ jobs:
           KMI: ${{ matrix.kmi }}
           EXPECTED_SIZE: ${{ needs.extract-cert-info.outputs.expected_size }}
           EXPECTED_HASH: ${{ needs.extract-cert-info.outputs.expected_hash }}
+          CUSTOM_KSU_PACKAGE: ${{ secrets.CUSTOM_KSU_PACKAGE }}
         run: |
           set -euo pipefail
           git config --global --add safe.directory "${GITHUB_WORKSPACE}/app-src"
 
+          KSU_PKG="$(printf '%s' "${CUSTOM_KSU_PACKAGE:-}" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+          if [ -z "$KSU_PKG" ]; then
+            KSU_PKG="me.weishu.kernelsu"
+          else
+            if [ "${#KSU_PKG}" -gt 60 ] || ! [[ "$KSU_PKG" =~ ^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$ ]]; then
+              echo "::error::Invalid Android package name in CUSTOM_KSU_PACKAGE"
+              exit 1
+            fi
+            echo "::add-mask::${KSU_PKG}"
+          fi
+
           EXTRA_ARGS=(
-            "KSU_PACKAGE_NAME=me.weishu.kernelsu"
+            "KSU_PACKAGE_NAME=${KSU_PKG}"
             "KSU_EXPECTED_SIZE=${EXPECTED_SIZE}"
             "KSU_EXPECTED_HASH=${EXPECTED_HASH}"
           )
@@ -438,8 +464,15 @@ jobs:
         shell: bash
         env:
           VERSION: ${{ needs.check-version.outputs.version_label }}
+          CUSTOM_KSU_PACKAGE: ${{ secrets.CUSTOM_KSU_PACKAGE }}
+          CUSTOM_OPLUS_ROOT_PACKAGE: ${{ secrets.CUSTOM_OPLUS_ROOT_PACKAGE }}
         run: |
           set -euo pipefail
+          KSU_PKG=$(python3 auto-builds/.github/scripts/harden-android-root-stack.py resolve-identity --field ksu-package)
+          if [ "$KSU_PKG" != "me.weishu.kernelsu" ]; then
+            echo "::add-mask::${KSU_PKG}"
+          fi
+
           sudo apt-get update -o Acquire::Retries=3
           sudo apt-get install -y --no-install-recommends zip
 
@@ -470,12 +503,17 @@ jobs:
           cp ../lkm-inputs/x86_64/*_kernelsu.ko userspace/ksud/bin/x86_64/
           test -s userspace/ksud/bin/aarch64/android15-6.6_kernelsu.ko
 
-          # 2) Build ksud (aarch64 + x86_64) embedding ksuinit and all KMI LKMs
+          # Force Cargo to re-evaluate build.rs so KSU_PACKAGE_NAME is never stale from rust-cache
+          touch userspace/ksud/build.rs
+
+          # 2) Build ksud (aarch64 + x86_64) embedding ksuinit, all KMI LKMs, and KSU_PACKAGE_NAME
           (
+            export KSU_PACKAGE_NAME="$KSU_PKG"
             source .github/scripts/setup-rust-build.sh aarch64-linux-android 26
             cargo build --locked --target aarch64-linux-android --release --manifest-path userspace/ksud/Cargo.toml
           )
           (
+            export KSU_PACKAGE_NAME="$KSU_PKG"
             source .github/scripts/setup-rust-build.sh x86_64-linux-android 26
             cargo build --locked --target x86_64-linux-android --release --manifest-path userspace/ksud/Cargo.toml
           )
@@ -546,8 +584,20 @@ jobs:
         shell: bash
         env:
           VERSION: ${{ needs.check-version.outputs.version_label }}
+          CUSTOM_KSU_PACKAGE: ${{ secrets.CUSTOM_KSU_PACKAGE }}
+          CUSTOM_KSU_NAME: ${{ secrets.CUSTOM_KSU_NAME }}
+          CUSTOM_OPLUS_ROOT_PACKAGE: ${{ secrets.CUSTOM_OPLUS_ROOT_PACKAGE }}
         run: |
           set -euo pipefail
+          KSU_PKG=$(python3 ../../auto-builds/.github/scripts/harden-android-root-stack.py resolve-identity --field ksu-package)
+          KSU_NAME=$(python3 ../../auto-builds/.github/scripts/harden-android-root-stack.py resolve-identity --field ksu-name)
+          if [ "$KSU_PKG" != "me.weishu.kernelsu" ]; then
+            echo "::add-mask::${KSU_PKG}"
+          fi
+          if [ "$KSU_NAME" != "KernelSU" ]; then
+            echo "::add-mask::${KSU_NAME}"
+          fi
+
           git fetch --tags --force origin || true
 
           COMPILE_SDK=$(sed -nE 's/.*androidCompileSdkVersion"\]?[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' build.gradle.kts | head -n 1)
@@ -581,7 +631,10 @@ jobs:
             if [ "$attempt" -gt 1 ]; then
               extra+=(--refresh-dependencies)
             fi
-            if "$GRADLE_BIN" --no-daemon --no-scan --stacktrace "${extra[@]}" :app:assembleRelease; then
+            if "$GRADLE_BIN" --no-daemon --no-scan --stacktrace "${extra[@]}" \
+              "-PKSU_PACKAGE_NAME=${KSU_PKG}" \
+              "-PKSU_NAME=${KSU_NAME}" \
+              :app:assembleRelease; then
               break
             fi
             if [ "$attempt" -eq 3 ]; then
@@ -658,8 +711,15 @@ jobs:
           KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
           EXPECTED_HASH: ${{ needs.extract-cert-info.outputs.expected_hash }}
           VERSION: ${{ needs.check-version.outputs.version_label }}
+          CUSTOM_KSU_PACKAGE: ${{ secrets.CUSTOM_KSU_PACKAGE }}
+          CUSTOM_OPLUS_ROOT_PACKAGE: ${{ secrets.CUSTOM_OPLUS_ROOT_PACKAGE }}
         run: |
           set -euo pipefail
+          EXPECTED_KSU_PKG=$(python3 auto-builds/.github/scripts/harden-android-root-stack.py resolve-identity --field ksu-package)
+          if [ "$EXPECTED_KSU_PKG" != "me.weishu.kernelsu" ]; then
+            echo "::add-mask::${EXPECTED_KSU_PKG}"
+          fi
+
           INPUT_APK="manager-input/KernelSU-Manager-${VERSION}-input.apk"
           KSUD_ARM64="ksud-input/ksud-arm64-v8a"
           KSUD_X64="ksud-input/ksud-x86_64"
@@ -719,8 +779,8 @@ jobs:
           fi
 
           PKG_ID=$("$AAPT2" dump packagename "$OUT_APK" | tr -d '\r\n ')
-          if [ "$PKG_ID" != "me.weishu.kernelsu" ]; then
-            echo "::error::Manager 包名异常: ${PKG_ID}"
+          if [ "$PKG_ID" != "$EXPECTED_KSU_PKG" ]; then
+            echo "::error::Manager APK 包名与预期配置不一致"
             exit 1
           fi
           test -s "$OUT_APK"
