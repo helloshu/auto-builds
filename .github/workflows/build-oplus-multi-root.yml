@@ -157,13 +157,24 @@ jobs:
     if: needs.check-version.outputs.has_new_version == 'true'
     runs-on: ubuntu-24.04
     steps:
-      - name: Require persistent Android signing identity
+      - name: Checkout helper scripts from auto-builds
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          path: auto-builds
+          persist-credentials: false
+
+      - name: Require persistent Android signing identity & validate optional stealth identity secrets
         shell: bash
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          CUSTOM_KSU_PACKAGE: ${{ secrets.CUSTOM_KSU_PACKAGE }}
+          CUSTOM_KSU_NAME: ${{ secrets.CUSTOM_KSU_NAME }}
+          CUSTOM_OPLUS_ROOT_PACKAGE: ${{ secrets.CUSTOM_OPLUS_ROOT_PACKAGE }}
+          CUSTOM_OPLUS_ROOT_NAME: ${{ secrets.CUSTOM_OPLUS_ROOT_NAME }}
         run: |
           set -euo pipefail
           for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
@@ -172,6 +183,8 @@ jobs:
               exit 1
             fi
           done
+          python3 auto-builds/.github/scripts/harden-android-root-stack.py resolve-identity --field oplus-package >/dev/null
+          python3 auto-builds/.github/scripts/harden-android-root-stack.py resolve-identity --field oplus-name >/dev/null
 
   source-archive:
     name: Archive clean upstream source
@@ -263,8 +276,25 @@ jobs:
 
       - name: Purge all prebuilt binaries, strip self-updater, and retain local wireless ADB
         shell: bash
+        env:
+          CUSTOM_KSU_PACKAGE: ${{ secrets.CUSTOM_KSU_PACKAGE }}
+          CUSTOM_KSU_NAME: ${{ secrets.CUSTOM_KSU_NAME }}
+          CUSTOM_OPLUS_ROOT_PACKAGE: ${{ secrets.CUSTOM_OPLUS_ROOT_PACKAGE }}
+          CUSTOM_OPLUS_ROOT_NAME: ${{ secrets.CUSTOM_OPLUS_ROOT_NAME }}
         run: |
           set -euo pipefail
+          for field_default in \
+            "ksu-package:me.weishu.kernelsu" \
+            "ksu-name:KernelSU" \
+            "oplus-package:com.littlecodesauce.oplusroot" \
+            "oplus-name:Oplus Root"; do
+            field="${field_default%%:*}"
+            defval="${field_default#*:}"
+            val=$(python3 auto-builds/.github/scripts/harden-android-root-stack.py resolve-identity --field "$field")
+            if [ "$val" != "$defval" ]; then
+              echo "::add-mask::${val}"
+            fi
+          done
           python3 auto-builds/.github/scripts/harden-android-root-stack.py prepare \
             --target oplus-multi-root \
             --src app-src \
@@ -473,8 +503,15 @@ jobs:
           KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
           ANDROID_CERT_SHA256: ${{ secrets.ANDROID_CERT_SHA256 }}
           VERSION: ${{ needs.check-version.outputs.version_label }}
+          CUSTOM_KSU_PACKAGE: ${{ secrets.CUSTOM_KSU_PACKAGE }}
+          CUSTOM_OPLUS_ROOT_PACKAGE: ${{ secrets.CUSTOM_OPLUS_ROOT_PACKAGE }}
         run: |
           set -euo pipefail
+          EXPECTED_OPLUS_PKG=$(python3 auto-builds/.github/scripts/harden-android-root-stack.py resolve-identity --field oplus-package)
+          if [ "$EXPECTED_OPLUS_PKG" != "com.littlecodesauce.oplusroot" ]; then
+            echo "::add-mask::${EXPECTED_OPLUS_PKG}"
+          fi
+
           INPUT="android-input/Oplus-Multi-Root-${VERSION}-android-unsigned.apk"
           test -s "$INPUT"
 
@@ -484,7 +521,7 @@ jobs:
 
           mkdir -p release-assets
           OUTPUT="release-assets/Oplus-Multi-Root-${VERSION}-android.apk"
-          EXTRA_ARGS=(--expected-package "com.littlecodesauce.oplusroot")
+          EXTRA_ARGS=(--expected-package "$EXPECTED_OPLUS_PKG")
           if [ -n "${ANDROID_CERT_SHA256:-}" ]; then
             EXTRA_ARGS+=(--expected-sha256 "$ANDROID_CERT_SHA256")
           fi
