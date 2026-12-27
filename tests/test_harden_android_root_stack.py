@@ -234,6 +234,182 @@ class HardenAndroidRootStackTests(unittest.TestCase):
                 self.assertNotIn("META-INF/CERT.RSA", names)
                 self.assertFalse(any("riscv64" in n for n in names))
 
+    def test_prepare_oplus_custom_stealth_packages_and_labels(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "oplus-stealth"
+            pkg_dir = root / "apk-multi" / "src" / "com" / "littlecodesauce" / "oplusroot"
+            assets_dir = root / "apk-multi" / "assets"
+            timer_dir = root / "third_party" / "CVE-2026-98260-timer"
+            uhid_dir = root / "third_party" / "uhidroot" / "native" / "tool" / "src"
+            for d in (pkg_dir, assets_dir, timer_dir, uhid_dir):
+                d.mkdir(parents=True)
+
+            (assets_dir / "uhidroot_tool").write_bytes(b"\x7fELFprebuilt")
+            (assets_dir / "late-load.sh").write_text(
+                "#!/system/bin/sh\nMGR_PKG=${MGR_PKG:-me.weishu.kernelsu}\n",
+                encoding="utf-8",
+            )
+            (assets_dir / "oplus98260_stage.sh").write_text(
+                '[ -n "$MGR_PKG" ] || MGR_PKG=me.weishu.kernelsu\n',
+                encoding="utf-8",
+            )
+            (assets_dir / "profile_op13t_g7e1f3c083cc6.json").write_text(
+                '{"ksu_manager": "me.weishu.kernelsu"}\n',
+                encoding="utf-8",
+            )
+            (timer_dir / "timer.c").write_text(
+                'const char *mgr = "me.weishu.kernelsu";\n',
+                encoding="utf-8",
+            )
+            (uhid_dir / "profile.h").write_text(
+                'snprintf(out->ksu_manager, sizeof(out->ksu_manager), "%s", "me.weishu.kernelsu");\n',
+                encoding="utf-8",
+            )
+
+            (root / "apk-multi" / "AndroidManifest.xml").write_text(
+                '<?xml version="1.0" encoding="utf-8"?>\n'
+                '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.littlecodesauce.oplusroot">\n'
+                '    <uses-permission android:name="android.permission.INTERNET" />\n'
+                '    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />\n'
+                '    <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" />\n'
+                '    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />\n'
+                '    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n'
+                "    <queries>\n"
+                '        <package android:name="me.weishu.kernelsu" />\n'
+                '        <package android:name="com.rifsxd.ksunext" />\n'
+                "    </queries>\n"
+                '    <application android:label="Oplus Root">\n'
+                '        <activity android:name=".MainActivity" android:exported="true" android:label="Oplus Root" />\n'
+                '        <service android:name=".WirelessDebugService" android:exported="false" />\n'
+                '        <service android:name=".Cve98432VpnService" android:exported="false" />\n'
+                '        <receiver android:name=".WirelessPairReceiver" android:exported="false" />\n'
+                '        <receiver android:name=".UpdateCleanupReceiver" android:exported="false" />\n'
+                '        <provider android:name="rikka.shizuku.ShizukuProvider" android:authorities="com.littlecodesauce.oplusroot.shizuku" />\n'
+                '        <provider android:name="com.monetcarlos.monetsu.MonetSUProvider" android:authorities="com.littlecodesauce.oplusroot.monetsu" />\n'
+                "    </application>\n"
+                "</manifest>\n",
+                encoding="utf-8",
+            )
+            (pkg_dir / "WirelessDebugService.java").write_text(
+                "package com.littlecodesauce.oplusroot;\n"
+                "public class WirelessDebugService {\n"
+                '    public static final String ACTION_START = "com.littlecodesauce.oplusroot.WADB_START";\n'
+                '    public static final String ACTION_PAIR = "com.littlecodesauce.oplusroot.WADB_PAIR";\n'
+                '    public static final String ACTION_STATE = "com.littlecodesauce.oplusroot.WADB_STATE";\n'
+                "}\n",
+                encoding="utf-8",
+            )
+            (pkg_dir / "WirelessPairReceiver.java").write_text(
+                "package com.littlecodesauce.oplusroot;\n"
+                "public class WirelessPairReceiver {\n"
+                '    public static final String ACTION_REPLY = "com.littlecodesauce.oplusroot.WADB_REPLY";\n'
+                "}\n",
+                encoding="utf-8",
+            )
+            (pkg_dir / "MainActivity.java").write_text(
+                "package com.littlecodesauce.oplusroot;\n"
+                "public class MainActivity {\n"
+                "    private static final String[][] MANAGERS = {\n"
+                '        {"kernelsu", "me.weishu.kernelsu", "KernelSU"},\n'
+                '        {"ksunext", "com.rifsxd.ksunext", "KernelSU Next"}\n'
+                "    };\n"
+                '    private String managerPkg = "me.weishu.kernelsu";\n'
+                '    private String managerLabel = "KernelSU";\n'
+                '    private static final String[] UPDATE_URLS = {"https://gh.dpik.top/x"};\n'
+                '    private static final String LANZOU_FOLDER_DEFAULT = "https://wwavo.lanzouq.com/b00g4qq8eb";\n'
+                '    private static final String LANZOU_UA = "Mozilla/5.0";\n'
+                "    private static final class Option {\n"
+                "        final String id, title, desc, kind, lib, arg, payload;\n"
+                "        final boolean available;\n"
+                "        Option(String id, String title, String desc, String kind, String lib, String arg, String payload, boolean available) {\n"
+                "            this.id = id; this.title = title; this.desc = desc; this.kind = kind;\n"
+                "            this.lib = lib; this.arg = arg; this.payload = payload;\n"
+                "            this.available = available;\n"
+                "        }\n"
+                "    }\n"
+                "    void uiBuild() {\n"
+                '        label("Oplus Root", 24f);\n'
+                "        header.addView(updateBtn, ublp);\n"
+                "    }\n"
+                "    /* comment mentioning me.weishu.kernelsu should not break */\n"
+                "    static void cleanupOldUpdateApks(Context context, boolean fromAlarm) {}\n"
+                "    static void scheduleUpdateCleanup(Context context) {}\n"
+                "    private void checkForUpdates(final boolean silent) {}\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            ksu_pkg = "com.example.memo.core"
+            ksu_lbl = "便签助手"
+            oplus_pkg = "com.example.weather.lite"
+            oplus_lbl = "天气日历"
+
+            MOD.prepare_oplus_multi_root(
+                root,
+                ksu_package=ksu_pkg,
+                ksu_label=ksu_lbl,
+                oplus_package=oplus_pkg,
+                oplus_label=oplus_lbl,
+            )
+
+            m_txt = (root / "apk-multi" / "AndroidManifest.xml").read_text(encoding="utf-8")
+            self.assertIn(f'package="{oplus_pkg}"', m_txt)
+            self.assertIn(f'<package android:name="{ksu_pkg}" />', m_txt)
+            self.assertNotIn("me.weishu.kernelsu", m_txt)
+            self.assertIn(f'android:label="{oplus_lbl}"', m_txt)
+            self.assertIn('android:name="com.littlecodesauce.oplusroot.MainActivity"', m_txt)
+            self.assertIn('android:name="com.littlecodesauce.oplusroot.WirelessDebugService"', m_txt)
+            self.assertIn('android:name="com.littlecodesauce.oplusroot.WirelessPairReceiver"', m_txt)
+            self.assertIn(f'android:authorities="{oplus_pkg}.shizuku"', m_txt)
+            self.assertIn(f'android:authorities="{oplus_pkg}.monetsu"', m_txt)
+
+            j_txt = (pkg_dir / "MainActivity.java").read_text(encoding="utf-8")
+            self.assertIn(f'{{"kernelsu", "{ksu_pkg}", "{ksu_lbl}"}}', j_txt)
+            self.assertIn(f'private String managerPkg = "{ksu_pkg}";', j_txt)
+            self.assertIn(f'private String managerLabel = "{ksu_lbl}";', j_txt)
+            self.assertIn(f'label("{oplus_lbl}", 24f);', j_txt)
+            self.assertNotIn('"me.weishu.kernelsu"', j_txt)
+
+            self.assertIn(
+                f'"{oplus_pkg}.WADB_START"',
+                (pkg_dir / "WirelessDebugService.java").read_text(encoding="utf-8"),
+            )
+            self.assertIn(
+                f'"{oplus_pkg}.WADB_REPLY"',
+                (pkg_dir / "WirelessPairReceiver.java").read_text(encoding="utf-8"),
+            )
+            self.assertIn(ksu_pkg, (assets_dir / "late-load.sh").read_text(encoding="utf-8"))
+            self.assertIn(ksu_pkg, (assets_dir / "oplus98260_stage.sh").read_text(encoding="utf-8"))
+            self.assertIn(ksu_pkg, (assets_dir / "profile_op13t_g7e1f3c083cc6.json").read_text(encoding="utf-8"))
+            self.assertIn(f'"{ksu_pkg}"', (timer_dir / "timer.c").read_text(encoding="utf-8"))
+            self.assertIn(f'"{ksu_pkg}"', (uhid_dir / "profile.h").read_text(encoding="utf-8"))
+
+    def test_stealth_identity_validation_does_not_echo_secrets(self) -> None:
+        bad_pkgs = [
+            "single_segment",
+            "com.123bad.app",
+            "com.example.default.app",
+            "com.example.switch.tool",
+            "com.example." + ("a" * 60),
+            "com.example.app;id",
+        ]
+        for secret_val in bad_pkgs:
+            with self.assertRaises(MOD.HardeningError) as ctx:
+                MOD.validate_android_package_name(secret_val, field_name="CUSTOM_KSU_PACKAGE")
+            self.assertNotIn(secret_val, str(ctx.exception))
+
+        for bad_label in ("", "a" * 33, 'Bad"Quote', "Bad<Xml>", "Bad$Gradle", "Bad/Path"):
+            with self.assertRaises(MOD.HardeningError) as ctx:
+                MOD.validate_app_label(bad_label, field_name="CUSTOM_KSU_NAME")
+            if bad_label:
+                self.assertNotIn(bad_label, str(ctx.exception))
+
+        with self.assertRaises(MOD.HardeningError):
+            MOD.resolve_stealth_identities(
+                ksu_package="com.example.same.pkg",
+                oplus_package="com.example.same.pkg",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
