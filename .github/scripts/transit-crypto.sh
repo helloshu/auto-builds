@@ -165,7 +165,7 @@ def cmd_load_env(env_file_str: str, export_gh: bool) -> None:
         val = values.get(field, "").strip()
         if len(val) >= 3:
             to_mask.add(val)
-    for field in ("APP_PACKAGE_ID", "MASK_WORDS"):
+    for field in ("APP_PACKAGE_ID", "MASK_WORDS", "SYSBRIDGE_SEED"):
         for token in values.get(field, "").replace(",", " ").split():
             if len(token) >= 3:
                 to_mask.add(token)

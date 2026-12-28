@@ -179,9 +179,6 @@ jobs:
       fail-fast: false
       matrix:
         kmi: ${{ fromJson(needs.prepare.outputs.kmi_json) }}
-    container:
-      image: ${{ needs.prepare.outputs.container_registry }}:${{ matrix.kmi }}-${{ needs.prepare.outputs.container_tag }}
-      options: --privileged
     steps:
       - name: Checkout transit scripts
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -196,40 +193,72 @@ jobs:
           name: transit-sysbridge-kit
           path: kit-in
 
-      - name: Build and encrypt target modules
+      - name: Decrypt transit kit
+        shell: bash
+        env:
+          TRANSIT_SECRET: ${{ secrets.TRANSIT_SECRET }}
+        run: |
+          set -euo pipefail
+          bash auto-builds/.github/scripts/transit-crypto.sh decrypt kit-in/kit.enc "$RUNNER_TEMP/kit"
+          bash auto-builds/.github/scripts/transit-crypto.sh load-env "$RUNNER_TEMP/kit/resolved.env"
+
+      - name: Build hardened kernel modules in DDK container (no transit secret)
         shell: bash
         env:
           KMI: ${{ matrix.kmi }}
           EXPECTED_SIZE: ${{ needs.extract-cert-info.outputs.expected_size }}
           EXPECTED_HASH: ${{ needs.extract-cert-info.outputs.expected_hash }}
-          TRANSIT_SECRET: ${{ secrets.TRANSIT_SECRET }}
           SYSBRIDGE_PKG: ${{ secrets.SYSBRIDGE_PKG }}
           SYSBRIDGE_LABEL: ${{ secrets.SYSBRIDGE_LABEL }}
           SYSBRIDGE_SALT: ${{ secrets.SYSBRIDGE_SALT }}
+          DDK_IMAGE: ${{ needs.prepare.outputs.container_registry }}:${{ matrix.kmi }}-${{ needs.prepare.outputs.container_tag }}
         run: |
           set -euo pipefail
-          MISSING_PKGS=()
-          command -v python3 >/dev/null 2>&1 || MISSING_PKGS+=(python3)
-          command -v openssl >/dev/null 2>&1 || MISSING_PKGS+=(openssl)
-          command -v git >/dev/null 2>&1 || MISSING_PKGS+=(git)
-          test -f /etc/ssl/certs/ca-certificates.crt || MISSING_PKGS+=(ca-certificates)
-          if [ "${#MISSING_PKGS[@]}" -gt 0 ]; then
-            apt-get update -o Acquire::Retries=3
-            apt-get install -y --no-install-recommends "${MISSING_PKGS[@]}"
-          fi
-
-          bash auto-builds/.github/scripts/transit-crypto.sh decrypt kit-in/kit.enc "$RUNNER_TEMP/kit"
-          bash auto-builds/.github/scripts/transit-crypto.sh load-env "$RUNNER_TEMP/kit/resolved.env"
           # shellcheck disable=SC1091
           . "$RUNNER_TEMP/kit/exports.sh"
+          mkdir -p "$RUNNER_TEMP/mod-out"
 
-          mkdir -p "${GITHUB_WORKSPACE}/mod-out" "${GITHUB_WORKSPACE}/transit-out"
-          bash "$RUNNER_TEMP/kit/target/scripts/build-kernel.sh" \
-            "$RUNNER_TEMP/kit" \
-            "${GITHUB_WORKSPACE}/mod-out"
+          docker run --rm \
+            --volume "$RUNNER_TEMP:$RUNNER_TEMP" \
+            --workdir "$RUNNER_TEMP" \
+            -e RUNNER_TEMP \
+            -e HOME=/tmp \
+            -e KMI \
+            -e EXPECTED_SIZE \
+            -e EXPECTED_HASH \
+            -e SYSBRIDGE_PKG \
+            -e SYSBRIDGE_LABEL \
+            -e SYSBRIDGE_SALT \
+            -e UPSTREAM_URL \
+            -e UPSTREAM_SHA \
+            -e SYSBRIDGE_SEED \
+            "$DDK_IMAGE" \
+            bash -c '
+              set -euo pipefail
+              MISSING_PKGS=()
+              command -v python3 >/dev/null 2>&1 || MISSING_PKGS+=(python3)
+              command -v openssl >/dev/null 2>&1 || MISSING_PKGS+=(openssl)
+              command -v git >/dev/null 2>&1 || MISSING_PKGS+=(git)
+              test -f /etc/ssl/certs/ca-certificates.crt || MISSING_PKGS+=(ca-certificates)
+              if [ "${#MISSING_PKGS[@]}" -gt 0 ]; then
+                apt-get update -o Acquire::Retries=3
+                apt-get install -y --no-install-recommends "${MISSING_PKGS[@]}"
+              fi
+              bash "$RUNNER_TEMP/kit/target/scripts/build-kernel.sh" \
+                "$RUNNER_TEMP/kit" \
+                "$RUNNER_TEMP/mod-out"
+            '
 
+      - name: Encrypt module output
+        shell: bash
+        env:
+          KMI: ${{ matrix.kmi }}
+          TRANSIT_SECRET: ${{ secrets.TRANSIT_SECRET }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${GITHUB_WORKSPACE}/transit-out"
           bash auto-builds/.github/scripts/transit-crypto.sh encrypt \
-            "${GITHUB_WORKSPACE}/mod-out" \
+            "$RUNNER_TEMP/mod-out" \
             "${GITHUB_WORKSPACE}/transit-out/mod-${KMI}.enc"
 
       - name: Upload encrypted module transit artifact (${{ matrix.kmi }})
@@ -293,21 +322,16 @@ jobs:
           rustup default stable
           rustup target add aarch64-linux-android x86_64-linux-android
 
-      - name: Decrypt modules, build native daemon, and encrypt outputs
+      - name: Decrypt kit and module inputs
         shell: bash
         env:
           TRANSIT_SECRET: ${{ secrets.TRANSIT_SECRET }}
-          SYSBRIDGE_PKG: ${{ secrets.SYSBRIDGE_PKG }}
-          SYSBRIDGE_LABEL: ${{ secrets.SYSBRIDGE_LABEL }}
-          SYSBRIDGE_SALT: ${{ secrets.SYSBRIDGE_SALT }}
         run: |
           set -euo pipefail
           bash auto-builds/.github/scripts/transit-crypto.sh decrypt kit-in/kit.enc "$RUNNER_TEMP/kit"
           bash auto-builds/.github/scripts/transit-crypto.sh load-env "$RUNNER_TEMP/kit/resolved.env"
-          # shellcheck disable=SC1091
-          . "$RUNNER_TEMP/kit/exports.sh"
 
-          mkdir -p "$RUNNER_TEMP/mod-inputs" "$RUNNER_TEMP/daemon-out" "$RUNNER_TEMP/rel-mod-assets" transit-out
+          mkdir -p "$RUNNER_TEMP/mod-inputs"
           shopt -s nullglob
           MOD_ENCS=(mod-enc/*.enc)
           if [ "${#MOD_ENCS[@]}" -eq 0 ]; then
@@ -318,12 +342,31 @@ jobs:
             bash auto-builds/.github/scripts/transit-crypto.sh decrypt "$enc" "$RUNNER_TEMP/mod-inputs"
           done
 
+      - name: Build hardened native daemon (no transit secret)
+        shell: bash
+        env:
+          SYSBRIDGE_PKG: ${{ secrets.SYSBRIDGE_PKG }}
+          SYSBRIDGE_LABEL: ${{ secrets.SYSBRIDGE_LABEL }}
+          SYSBRIDGE_SALT: ${{ secrets.SYSBRIDGE_SALT }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          . "$RUNNER_TEMP/kit/exports.sh"
+
+          mkdir -p "$RUNNER_TEMP/daemon-out" "$RUNNER_TEMP/rel-mod-assets"
           bash "$RUNNER_TEMP/kit/target/scripts/build-userspace.sh" \
             "$RUNNER_TEMP/kit" \
             "$RUNNER_TEMP/mod-inputs" \
             "$RUNNER_TEMP/daemon-out" \
             "$RUNNER_TEMP/rel-mod-assets"
 
+      - name: Encrypt daemon outputs
+        shell: bash
+        env:
+          TRANSIT_SECRET: ${{ secrets.TRANSIT_SECRET }}
+        run: |
+          set -euo pipefail
+          mkdir -p transit-out
           bash auto-builds/.github/scripts/transit-crypto.sh encrypt "$RUNNER_TEMP/daemon-out" transit-out/daemon.enc
           bash auto-builds/.github/scripts/transit-crypto.sh encrypt "$RUNNER_TEMP/rel-mod-assets" transit-out/mod-rel.enc
 
@@ -376,26 +419,39 @@ jobs:
         with:
           packages: platform-tools
 
-      - name: Build unsigned Android client and encrypt output
+      - name: Decrypt transit kit
         shell: bash
         env:
           TRANSIT_SECRET: ${{ secrets.TRANSIT_SECRET }}
+        run: |
+          set -euo pipefail
+          bash auto-builds/.github/scripts/transit-crypto.sh decrypt kit-in/kit.enc "$RUNNER_TEMP/kit"
+          bash auto-builds/.github/scripts/transit-crypto.sh load-env "$RUNNER_TEMP/kit/resolved.env"
+
+      - name: Build unsigned Android client (no transit secret)
+        shell: bash
+        env:
           SYSBRIDGE_PKG: ${{ secrets.SYSBRIDGE_PKG }}
           SYSBRIDGE_LABEL: ${{ secrets.SYSBRIDGE_LABEL }}
           SYSBRIDGE_SALT: ${{ secrets.SYSBRIDGE_SALT }}
         run: |
           set -euo pipefail
-          bash auto-builds/.github/scripts/transit-crypto.sh decrypt kit-in/kit.enc "$RUNNER_TEMP/kit"
-          bash auto-builds/.github/scripts/transit-crypto.sh load-env "$RUNNER_TEMP/kit/resolved.env"
           # shellcheck disable=SC1091
           . "$RUNNER_TEMP/kit/exports.sh"
 
-          mkdir -p "$RUNNER_TEMP/client-out" transit-out
+          mkdir -p "$RUNNER_TEMP/client-out"
           bash "$RUNNER_TEMP/kit/target/scripts/build-manager.sh" \
             "$RUNNER_TEMP/kit" \
             "${GITHUB_WORKSPACE}/auto-builds" \
             "$RUNNER_TEMP/client-out"
 
+      - name: Encrypt client output
+        shell: bash
+        env:
+          TRANSIT_SECRET: ${{ secrets.TRANSIT_SECRET }}
+        run: |
+          set -euo pipefail
+          mkdir -p transit-out
           bash auto-builds/.github/scripts/transit-crypto.sh encrypt "$RUNNER_TEMP/client-out" transit-out/client.enc
 
       - name: Upload encrypted client transit artifact
@@ -446,30 +502,36 @@ jobs:
           pattern: transit-sysbridge-*
           merge-multiple: true
 
-      - name: Decrypt, repack, sign, and verify release artifacts
+      - name: Decrypt transit artifacts
         shell: bash
         env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
           TRANSIT_SECRET: ${{ secrets.TRANSIT_SECRET }}
-          EXPECTED_HASH: ${{ needs.extract-cert-info.outputs.expected_hash }}
-          SYSBRIDGE_PKG: ${{ secrets.SYSBRIDGE_PKG }}
-          SYSBRIDGE_LABEL: ${{ secrets.SYSBRIDGE_LABEL }}
-          SYSBRIDGE_SALT: ${{ secrets.SYSBRIDGE_SALT }}
         run: |
           set -euo pipefail
           bash auto-builds/.github/scripts/transit-crypto.sh decrypt transit-in/kit.enc "$RUNNER_TEMP/kit"
           bash auto-builds/.github/scripts/transit-crypto.sh load-env "$RUNNER_TEMP/kit/resolved.env"
-          # shellcheck disable=SC1091
-          . "$RUNNER_TEMP/kit/exports.sh"
 
           mkdir -p "$RUNNER_TEMP/client-in" "$RUNNER_TEMP/daemon-in" "$RUNNER_TEMP/release-assets"
           bash auto-builds/.github/scripts/transit-crypto.sh decrypt transit-in/client.enc "$RUNNER_TEMP/client-in"
           bash auto-builds/.github/scripts/transit-crypto.sh decrypt transit-in/daemon.enc "$RUNNER_TEMP/daemon-in"
           bash auto-builds/.github/scripts/transit-crypto.sh decrypt transit-in/mod-rel.enc "$RUNNER_TEMP/release-assets"
           bash auto-builds/.github/scripts/transit-crypto.sh decrypt transit-in/src.enc "$RUNNER_TEMP/release-assets"
+
+      - name: Repack, sign, and verify release artifacts
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          EXPECTED_HASH: ${{ needs.extract-cert-info.outputs.expected_hash }}
+          SYSBRIDGE_PKG: ${{ secrets.SYSBRIDGE_PKG }}
+          SYSBRIDGE_LABEL: ${{ secrets.SYSBRIDGE_LABEL }}
+          SYSBRIDGE_SALT: ${{ secrets.SYSBRIDGE_SALT }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          . "$RUNNER_TEMP/kit/exports.sh"
 
           bash "$RUNNER_TEMP/kit/target/scripts/sign-and-verify.sh" \
             "$RUNNER_TEMP/kit" \

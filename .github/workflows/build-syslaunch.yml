@@ -145,10 +145,18 @@ jobs:
             'build-tools;35.0.0' \
             'ndk;28.2.13676358'
 
-      - name: Decrypt kit, harden sources, build unsigned APK, and encrypt output
+      - name: Decrypt transit kit
         shell: bash
         env:
           TRANSIT_SECRET: ${{ secrets.TRANSIT_SECRET }}
+        run: |
+          set -euo pipefail
+          bash auto-builds/.github/scripts/transit-crypto.sh decrypt kit-in/kit.enc "$RUNNER_TEMP/kit"
+          bash auto-builds/.github/scripts/transit-crypto.sh load-env "$RUNNER_TEMP/kit/resolved.env"
+
+      - name: Build unsigned launcher APK (no transit secret)
+        shell: bash
+        env:
           SYSBRIDGE_PKG: ${{ secrets.SYSBRIDGE_PKG }}
           SYSBRIDGE_LABEL: ${{ secrets.SYSBRIDGE_LABEL }}
           SYSBRIDGE_SALT: ${{ secrets.SYSBRIDGE_SALT }}
@@ -156,16 +164,21 @@ jobs:
           SYSLAUNCH_LABEL: ${{ secrets.SYSLAUNCH_LABEL }}
         run: |
           set -euo pipefail
-          bash auto-builds/.github/scripts/transit-crypto.sh decrypt kit-in/kit.enc "$RUNNER_TEMP/kit"
-          bash auto-builds/.github/scripts/transit-crypto.sh load-env "$RUNNER_TEMP/kit/resolved.env"
           # shellcheck disable=SC1091
           . "$RUNNER_TEMP/kit/exports.sh"
 
-          mkdir -p "$RUNNER_TEMP/apk-out" transit-out
+          mkdir -p "$RUNNER_TEMP/apk-out"
           bash "$RUNNER_TEMP/kit/target/scripts/build-apk.sh" \
             "$RUNNER_TEMP/kit" \
             "$RUNNER_TEMP/apk-out"
 
+      - name: Encrypt APK output
+        shell: bash
+        env:
+          TRANSIT_SECRET: ${{ secrets.TRANSIT_SECRET }}
+        run: |
+          set -euo pipefail
+          mkdir -p transit-out
           bash auto-builds/.github/scripts/transit-crypto.sh encrypt \
             "$RUNNER_TEMP/apk-out" \
             transit-out/apk.enc
@@ -218,6 +231,19 @@ jobs:
           pattern: transit-syslaunch-*
           merge-multiple: true
 
+      - name: Decrypt transit artifacts
+        shell: bash
+        env:
+          TRANSIT_SECRET: ${{ secrets.TRANSIT_SECRET }}
+        run: |
+          set -euo pipefail
+          bash auto-builds/.github/scripts/transit-crypto.sh decrypt transit-in/kit.enc "$RUNNER_TEMP/kit"
+          bash auto-builds/.github/scripts/transit-crypto.sh load-env "$RUNNER_TEMP/kit/resolved.env"
+
+          mkdir -p "$RUNNER_TEMP/client-in" "$RUNNER_TEMP/release-assets"
+          bash auto-builds/.github/scripts/transit-crypto.sh decrypt transit-in/apk.enc "$RUNNER_TEMP/client-in"
+          bash auto-builds/.github/scripts/transit-crypto.sh decrypt transit-in/src.enc "$RUNNER_TEMP/release-assets"
+
       - name: Sign, verify, and stage release assets
         shell: bash
         env:
@@ -226,7 +252,6 @@ jobs:
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
           ANDROID_CERT_SHA256: ${{ secrets.ANDROID_CERT_SHA256 }}
-          TRANSIT_SECRET: ${{ secrets.TRANSIT_SECRET }}
           SYSBRIDGE_PKG: ${{ secrets.SYSBRIDGE_PKG }}
           SYSBRIDGE_LABEL: ${{ secrets.SYSBRIDGE_LABEL }}
           SYSBRIDGE_SALT: ${{ secrets.SYSBRIDGE_SALT }}
@@ -234,14 +259,8 @@ jobs:
           SYSLAUNCH_LABEL: ${{ secrets.SYSLAUNCH_LABEL }}
         run: |
           set -euo pipefail
-          bash auto-builds/.github/scripts/transit-crypto.sh decrypt transit-in/kit.enc "$RUNNER_TEMP/kit"
-          bash auto-builds/.github/scripts/transit-crypto.sh load-env "$RUNNER_TEMP/kit/resolved.env"
           # shellcheck disable=SC1091
           . "$RUNNER_TEMP/kit/exports.sh"
-
-          mkdir -p "$RUNNER_TEMP/client-in" "$RUNNER_TEMP/release-assets"
-          bash auto-builds/.github/scripts/transit-crypto.sh decrypt transit-in/apk.enc "$RUNNER_TEMP/client-in"
-          bash auto-builds/.github/scripts/transit-crypto.sh decrypt transit-in/src.enc "$RUNNER_TEMP/release-assets"
 
           bash "$RUNNER_TEMP/kit/target/scripts/sign-and-verify.sh" \
             "$RUNNER_TEMP/kit" \
