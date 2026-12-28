@@ -246,7 +246,9 @@ class HardenAndroidRootStackTests(unittest.TestCase):
 
             (assets_dir / "uhidroot_tool").write_bytes(b"\x7fELFprebuilt")
             (assets_dir / "late-load.sh").write_text(
-                "#!/system/bin/sh\nMGR_PKG=${MGR_PKG:-me.weishu.kernelsu}\n",
+                "#!/system/bin/sh\n"
+                "MGR_PKG=${MGR_PKG:-me.weishu.kernelsu}\n"
+                'f="$d/lib/$_abi/libksud.so"\n',
                 encoding="utf-8",
             )
             (assets_dir / "oplus98260_stage.sh").write_text(
@@ -329,7 +331,14 @@ class HardenAndroidRootStackTests(unittest.TestCase):
                 "    }\n"
                 "    void uiBuild() {\n"
                 '        label("Oplus Root", 24f);\n'
+                '        boolean as = prefs.getBoolean("allow_shell", true);\n'
+                '        boolean ad = prefs.getBoolean("auto_disable_devopts", false);\n'
+                '        String k = dir + "/libksud.so";\n'
+                '        String u = dir + "/libksud_universal.so";\n'
                 "        header.addView(updateBtn, ublp);\n"
+                "    }\n"
+                "    private void disableDeveloperOptionsIfEnabled(String[] baseEnv) {\n"
+                '        if (!prefs.getBoolean("auto_disable_devopts", false)) return;\n'
                 "    }\n"
                 "    /* comment mentioning me.weishu.kernelsu should not break */\n"
                 "    static void cleanupOldUpdateApks(Context context, boolean fromAlarm) {}\n"
@@ -343,6 +352,7 @@ class HardenAndroidRootStackTests(unittest.TestCase):
             ksu_lbl = "便签助手"
             oplus_pkg = "com.example.weather.lite"
             oplus_lbl = "天气日历"
+            ksu_names = MOD.derive_ksu_stealth_names(ksu_pkg)
 
             MOD.prepare_oplus_multi_root(
                 root,
@@ -352,37 +362,276 @@ class HardenAndroidRootStackTests(unittest.TestCase):
                 oplus_label=oplus_lbl,
             )
 
+            self.assertFalse(pkg_dir.exists())
+            relocated_dir = root / "apk-multi" / "src" / "com" / "example" / "weather" / "lite"
+            self.assertTrue((relocated_dir / "MainActivity.java").is_file())
+
             m_txt = (root / "apk-multi" / "AndroidManifest.xml").read_text(encoding="utf-8")
             self.assertIn(f'package="{oplus_pkg}"', m_txt)
             self.assertIn(f'<package android:name="{ksu_pkg}" />', m_txt)
             self.assertNotIn("me.weishu.kernelsu", m_txt)
+            self.assertNotIn("com.rifsxd.ksunext", m_txt)
+            self.assertNotIn("littlecodesauce", m_txt)
             self.assertIn(f'android:label="{oplus_lbl}"', m_txt)
-            self.assertIn('android:name="com.littlecodesauce.oplusroot.MainActivity"', m_txt)
-            self.assertIn('android:name="com.littlecodesauce.oplusroot.WirelessDebugService"', m_txt)
-            self.assertIn('android:name="com.littlecodesauce.oplusroot.WirelessPairReceiver"', m_txt)
+            self.assertIn('android:name=".MainActivity"', m_txt)
+            self.assertIn('android:name=".WirelessDebugService"', m_txt)
+            self.assertIn('android:name=".WirelessPairReceiver"', m_txt)
             self.assertIn(f'android:authorities="{oplus_pkg}.shizuku"', m_txt)
             self.assertIn(f'android:authorities="{oplus_pkg}.monetsu"', m_txt)
 
-            j_txt = (pkg_dir / "MainActivity.java").read_text(encoding="utf-8")
+            j_txt = (relocated_dir / "MainActivity.java").read_text(encoding="utf-8")
+            self.assertIn(f"package {oplus_pkg};", j_txt)
+            self.assertNotIn("littlecodesauce", j_txt)
             self.assertIn(f'{{"kernelsu", "{ksu_pkg}", "{ksu_lbl}"}}', j_txt)
             self.assertIn(f'private String managerPkg = "{ksu_pkg}";', j_txt)
             self.assertIn(f'private String managerLabel = "{ksu_lbl}";', j_txt)
             self.assertIn(f'label("{oplus_lbl}", 24f);', j_txt)
+            self.assertIn('prefs.getBoolean("allow_shell", false)', j_txt)
+            self.assertIn('prefs.getBoolean("auto_disable_devopts", true)', j_txt)
+            self.assertIn("adb_wifi_enabled 0", j_txt)
+            self.assertIn("adb_enabled 0", j_txt)
+            self.assertIn(ksu_names["ksud_so"], j_txt)
+            self.assertIn("libksud_universal.so", j_txt)
             self.assertNotIn('"me.weishu.kernelsu"', j_txt)
 
             self.assertIn(
                 f'"{oplus_pkg}.WADB_START"',
-                (pkg_dir / "WirelessDebugService.java").read_text(encoding="utf-8"),
+                (relocated_dir / "WirelessDebugService.java").read_text(encoding="utf-8"),
             )
             self.assertIn(
                 f'"{oplus_pkg}.WADB_REPLY"',
-                (pkg_dir / "WirelessPairReceiver.java").read_text(encoding="utf-8"),
+                (relocated_dir / "WirelessPairReceiver.java").read_text(encoding="utf-8"),
             )
-            self.assertIn(ksu_pkg, (assets_dir / "late-load.sh").read_text(encoding="utf-8"))
+            late_sh = (assets_dir / "late-load.sh").read_text(encoding="utf-8")
+            self.assertIn(ksu_pkg, late_sh)
+            self.assertIn(ksu_names["ksud_so"], late_sh)
+            self.assertNotIn("libksud.so", late_sh)
             self.assertIn(ksu_pkg, (assets_dir / "oplus98260_stage.sh").read_text(encoding="utf-8"))
             self.assertIn(ksu_pkg, (assets_dir / "profile_op13t_g7e1f3c083cc6.json").read_text(encoding="utf-8"))
             self.assertIn(f'"{ksu_pkg}"', (timer_dir / "timer.c").read_text(encoding="utf-8"))
             self.assertIn(f'"{ksu_pkg}"', (uhid_dir / "profile.h").read_text(encoding="utf-8"))
+
+    def test_jni_mangle_and_derive_ksu_stealth_names(self) -> None:
+        self.assertEqual(MOD.jni_mangle_package("com.example.note"), "com_example_note")
+        self.assertEqual(MOD.jni_mangle_package("com.acme_note.core_ui"), "com_acme_1note_core_1ui")
+
+        defaults = MOD.derive_ksu_stealth_names("me.weishu.kernelsu")
+        self.assertEqual(defaults["ksud_so"], "libksud.so")
+        self.assertEqual(defaults["jni_so"], "libkernelsu.so")
+        self.assertEqual(defaults["adbroot_so"], "libadbroot.so")
+
+        custom = MOD.derive_ksu_stealth_names("com.acme_note.tool")
+        self.assertEqual(custom, MOD.derive_ksu_stealth_names("com.acme_note.tool"))
+        self.assertEqual(
+            len({custom["ksud_so"], custom["jni_so"], custom["adbroot_so"]}),
+            3,
+        )
+        for val in (custom["ksud_so"], custom["jni_so"], custom["adbroot_so"], custom["uri_scheme"]):
+            for bad in MOD.STEALTH_FORBIDDEN_STEM_TOKENS:
+                self.assertNotIn(bad, val)
+
+    def test_prepare_kernelsu_deep_customization_and_repack(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "kernelsu"
+            ksud_src = root / "userspace" / "ksud" / "src"
+            app_dir = root / "manager" / "app"
+            main_dir = app_dir / "src" / "main"
+            cpp_dir = main_dir / "cpp"
+            java_pkg = main_dir / "java" / "me" / "weishu" / "kernelsu"
+            aidl_pkg = main_dir / "aidl" / "me" / "weishu" / "kernelsu"
+            test_pkg = app_dir / "src" / "test" / "java" / "me" / "weishu" / "kernelsu"
+            res_vals = main_dir / "res" / "values"
+
+            for d in (
+                ksud_src,
+                cpp_dir,
+                java_pkg / "magica",
+                java_pkg / "ui" / "util" / "module",
+                java_pkg / "ui" / "navigation3",
+                java_pkg / "ui" / "screen" / "home",
+                java_pkg / "data" / "repository",
+                aidl_pkg,
+                test_pkg,
+                res_vals,
+            ):
+                d.mkdir(parents=True, exist_ok=True)
+
+            (ksud_src / "late_load.rs").write_text(
+                'let _ = Command::new("am").args(["start", "-n", '
+                '&format!("{package_name}/me.weishu.kernelsu.ui.MainActivity")]).status();\n',
+                encoding="utf-8",
+            )
+            (app_dir / "build.gradle.kts").write_text(
+                'val defaultManagerPackageName = if (isPrBuild) "me.weishu.kernelsu.pr" else "me.weishu.kernelsu"\n'
+                'val defaultManagerName = if (isPrBuild) "KernelSU PR" else "KernelSU"\n'
+                "android {\n"
+                '    namespace = "me.weishu.kernelsu"\n'
+                "}\n",
+                encoding="utf-8",
+            )
+            (main_dir / "AndroidManifest.xml").write_text(
+                '<?xml version="1.0" encoding="utf-8"?>\n'
+                '<manifest xmlns:android="http://schemas.android.com/apk/res/android">\n'
+                '    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />\n'
+                "    <application\n"
+                '        android:name=".KernelSUApplication"\n'
+                '        android:theme="@style/Theme.KernelSU"\n'
+                '        android:zygotePreloadName="me.weishu.kernelsu.magica.AppZygotePreload">\n'
+                '        <activity android:name=".ui.MainActivity" android:exported="true" android:theme="@style/Theme.KernelSU.Starting">\n'
+                "            <intent-filter>\n"
+                '                <action android:name="android.intent.action.MAIN" />\n'
+                '                <category android:name="android.intent.category.LAUNCHER" />\n'
+                "            </intent-filter>\n"
+                "            <intent-filter>\n"
+                '                <action android:name="android.intent.action.VIEW" />\n'
+                '                <data android:scheme="content" android:mimeType="application/zip" />\n'
+                "            </intent-filter>\n"
+                "            <intent-filter>\n"
+                '                <action android:name="android.intent.action.VIEW" />\n'
+                '                <data android:host="action" android:scheme="ksu" />\n'
+                "            </intent-filter>\n"
+                "            <intent-filter>\n"
+                '                <action android:name="android.intent.action.VIEW" />\n'
+                '                <data android:host="webui" android:scheme="ksu" />\n'
+                "            </intent-filter>\n"
+                "        </activity>\n"
+                '        <activity android:name=".ui.webui.WebUIActivity" android:exported="false" android:theme="@style/Theme.KernelSU.WebUI" />\n'
+                '        <service android:name=".magica.MagicaService" android:exported="false" android:useAppZygote="true" />\n'
+                '        <receiver android:name=".magica.BootCompletedReceiver" android:exported="false">\n'
+                '            <intent-filter><action android:name="me.weishu.kernelsu.magica.LAUNCH" /></intent-filter>\n'
+                "        </receiver>\n"
+                "    </application>\n"
+                "</manifest>\n",
+                encoding="utf-8",
+            )
+            (res_vals / "themes.xml").write_text(
+                '<resources>\n'
+                '    <style name="Theme.KernelSU" parent="android:Theme.Material.Light.NoActionBar" />\n'
+                '    <style name="Theme.KernelSU.Starting" parent="Theme.SplashScreen" />\n'
+                '    <style name="Theme.KernelSU.WebUI" parent="Theme.KernelSU" />\n'
+                "</resources>\n",
+                encoding="utf-8",
+            )
+            (cpp_dir / "CMakeLists.txt").write_text(
+                'project("kernelsu")\n'
+                "add_library(kernelsu SHARED jni.cc ksu.cc)\n"
+                "target_include_directories(kernelsu PRIVATE .)\n"
+                "target_link_libraries(kernelsu ${log-lib})\n"
+                "add_library(adbroot SHARED adbroot.cc)\n"
+                "target_link_libraries(adbroot ${log-lib})\n",
+                encoding="utf-8",
+            )
+            jni_methods = [
+                "getVersion",
+                "getKernelUAPIVersion",
+                "getManagerUAPIVersion",
+                "getSuperuserCount",
+                "isSafeMode",
+                "isLkmMode",
+                "isLkmBundled",
+                "isLateLoadMode",
+                "isManager",
+                "isPrBuild",
+            ]
+            jni_body = "".join(
+                f"extern \"C\" JNIEXPORT jint JNICALL Java_me_weishu_kernelsu_Natives_{m}(JNIEnv*, jobject) {{ return 0; }}\n"
+                for m in jni_methods
+            )
+            jni_body += (
+                'void f1(JNIEnv *env) { env->FindClass("me/weishu/kernelsu/Natives$Profile"); }\n'
+                'void f2(JNIEnv *env) { env->FindClass("me/weishu/kernelsu/Natives$Profile"); }\n'
+                "int fork_dont_care_and_exec_ksud(const char *p, const char *pkg) { return 0; }\n"
+                "extern \"C\" JNIEXPORT void JNICALL Java_me_weishu_kernelsu_magica_AppZygotePreload_forkDontCareAndExecKsud() {}\n"
+            )
+            (cpp_dir / "jni.cc").write_text(jni_body, encoding="utf-8")
+            (java_pkg / "KernelSUApplication.kt").write_text(
+                "package me.weishu.kernelsu\n"
+                "lateinit var ksuApp: KernelSUApplication\n"
+                "class KernelSUApplication {\n"
+                '    val ua = "KernelSU/${BuildConfig.VERSION_CODE}"\n'
+                "}\n",
+                encoding="utf-8",
+            )
+            (java_pkg / "Natives.kt").write_text(
+                "package me.weishu.kernelsu\n"
+                'object Natives { init { System.loadLibrary("kernelsu") } }\n',
+                encoding="utf-8",
+            )
+            (java_pkg / "ui" / "util" / "KsuCli.kt").write_text(
+                "package me.weishu.kernelsu.ui.util\n"
+                'val d = "libksud.so"\n'
+                'val a = "libadbroot.so"\n'
+                'val k = "kernelsu-tmp-lkm.ko"\n',
+                encoding="utf-8",
+            )
+            (java_pkg / "ui" / "navigation3" / "IntentDispatcher.kt").write_text(
+                "package me.weishu.kernelsu.ui.navigation3\n"
+                'private const val SCHEME_KSU = "ksu"\n',
+                encoding="utf-8",
+            )
+            (java_pkg / "ui" / "util" / "module" / "Shortcut.kt").write_text(
+                "package me.weishu.kernelsu.ui.util.module\n"
+                'const val SCHEME_KSU = "ksu"\n',
+                encoding="utf-8",
+            )
+            (java_pkg / "ui" / "screen" / "home" / "HomeScreen.kt").write_text(
+                "package me.weishu.kernelsu.ui.screen.home\n"
+                "import me.weishu.kernelsu.magica.MagicaService\n"
+                "val c = MagicaService::class.java\n",
+                encoding="utf-8",
+            )
+            (java_pkg / "data" / "repository" / "SettingsRepositoryImpl.kt").write_text(
+                "package me.weishu.kernelsu.data.repository\n"
+                "import me.weishu.kernelsu.magica.BootCompletedReceiver\n"
+                "val r = BootCompletedReceiver::class.java\n",
+                encoding="utf-8",
+            )
+            (java_pkg / "magica" / "AppZygotePreload.java").write_text("class AppZygotePreload {}", encoding="utf-8")
+            (java_pkg / "magica" / "BootCompletedReceiver.java").write_text("class BootCompletedReceiver {}", encoding="utf-8")
+            (java_pkg / "magica" / "MagicaService.java").write_text("class MagicaService {}", encoding="utf-8")
+            (aidl_pkg / "IKsuInterface.aidl").write_text("package me.weishu.kernelsu;\ninterface IKsuInterface {}\n", encoding="utf-8")
+            (test_pkg / "SampleTest.kt").write_text("package me.weishu.kernelsu\nclass SampleTest\n", encoding="utf-8")
+
+            custom_pkg = "com.acme_note.tool"
+            custom_lbl = "日常便签"
+            names = MOD.derive_ksu_stealth_names(custom_pkg)
+
+            MOD.prepare_kernelsu(root, ksu_package=custom_pkg, ksu_label=custom_lbl)
+
+            self.assertIn(
+                f"{{package_name}}/{custom_pkg}.ui.MainActivity",
+                (ksud_src / "late_load.rs").read_text(encoding="utf-8"),
+            )
+            jni_patched = (cpp_dir / "jni.cc").read_text(encoding="utf-8")
+            self.assertIn("Java_com_acme_1note_tool_Natives_getVersion", jni_patched)
+            self.assertIn("com/acme_note/tool/Natives$Profile", jni_patched)
+            self.assertNotIn("AppZygotePreload", jni_patched)
+
+            cmake_patched = (cpp_dir / "CMakeLists.txt").read_text(encoding="utf-8")
+            self.assertIn(f"add_library({names['jni_lib']} SHARED jni.cc ksu.cc)", cmake_patched)
+            self.assertIn(f"add_library({names['adbroot_lib']} SHARED adbroot.cc)", cmake_patched)
+
+            # Build unsigned + repacked APKs and run verification gates
+            in_apk = Path(tmp) / "unsigned-mgr.apk"
+            out_apk = Path(tmp) / "repacked-mgr.apk"
+            with zipfile.ZipFile(in_apk, "w") as zf:
+                zf.writestr("AndroidManifest.xml", (main_dir / "AndroidManifest.xml").read_bytes())
+                zf.writestr("classes.dex", b"dex\n035\x00Lcom/acme_note/tool/CoreApplication;")
+                zf.writestr(f"lib/arm64-v8a/{names['jni_so']}", b"\x7fELFjni64")
+                zf.writestr(f"lib/x86_64/{names['jni_so']}", b"\x7fELFjnix64")
+                zf.writestr(f"lib/arm64-v8a/{names['adbroot_so']}", b"\x7fELFadb64")
+                zf.writestr(f"lib/x86_64/{names['adbroot_so']}", b"\x7fELFadbx64")
+
+            MOD.verify_artifact("kernelsu-unsigned", in_apk, ksu_package=custom_pkg)
+            ksud64 = Path(tmp) / "ksud64"
+            ksudx64 = Path(tmp) / "ksudx64"
+            ksud64.write_bytes(b"\x7fELFksud64")
+            ksudx64.write_bytes(b"\x7fELFksudx64")
+            MOD.repack_kernelsu_apk(in_apk, ksud64, ksudx64, out_apk, ksu_package=custom_pkg)
+            with zipfile.ZipFile(out_apk, "r") as zf:
+                znames = set(zf.namelist())
+                self.assertIn(f"lib/arm64-v8a/{names['ksud_so']}", znames)
+                self.assertNotIn("lib/arm64-v8a/libksud.so", znames)
 
     def test_stealth_identity_validation_does_not_echo_secrets(self) -> None:
         bad_pkgs = [

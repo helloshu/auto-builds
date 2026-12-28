@@ -257,6 +257,451 @@ def resolve_stealth_identities(
     return resolved_ksu_pkg, resolved_ksu_lbl, resolved_oplus_pkg, resolved_oplus_lbl
 
 
+STEALTH_FORBIDDEN_STEM_TOKENS = (
+    "ksu",
+    "kernel",
+    "su",
+    "root",
+    "adb",
+    "magisk",
+    "apatch",
+    "zygisk",
+    "weishu",
+    "magica",
+    "sukisu",
+    "shamiko",
+)
+
+
+def jni_mangle_package(pkg: str) -> str:
+    """Mangle a Java package name according to JNI native method resolution rules."""
+    return pkg.replace("_", "_1").replace(".", "_")
+
+
+def derive_ksu_stealth_names(ksu_package: str) -> dict[str, str]:
+    """Derive deterministic native library and scheme identifiers for a package name."""
+    pkg = (
+        DEFAULT_KSU_PACKAGE
+        if ksu_package == DEFAULT_KSU_PACKAGE
+        else validate_android_package_name(ksu_package, field_name="CUSTOM_KSU_PACKAGE")
+    )
+    if pkg == DEFAULT_KSU_PACKAGE:
+        return {
+            "ksud_so": "libksud.so",
+            "jni_lib": "kernelsu",
+            "jni_so": "libkernelsu.so",
+            "adbroot_lib": "adbroot",
+            "adbroot_so": "libadbroot.so",
+            "app_class": "KernelSUApplication",
+            "uri_scheme": "ksu",
+        }
+
+    used: set[str] = set()
+
+    def _pick_alpha_stem(role: str, length: int, prefix: str = "") -> str:
+        for nonce in range(1024):
+            digest = hashlib.sha256(
+                f"auto-builds-pkg-v2:{role}:{nonce}:{pkg}".encode("utf-8")
+            ).digest()
+            chars: list[str] = []
+            block = digest
+            while len(chars) < length:
+                for b in block:
+                    chars.append(chr(ord("a") + (b % 26)))
+                    if len(chars) == length:
+                        break
+                if len(chars) < length:
+                    block = hashlib.sha256(block).digest()
+            candidate = prefix + "".join(chars)
+            if candidate in used:
+                continue
+            if any(tok in candidate for tok in STEALTH_FORBIDDEN_STEM_TOKENS):
+                continue
+            used.add(candidate)
+            return candidate
+        raise HardeningError("Unable to derive collision-free library identifier")
+
+    ksud_stem = _pick_alpha_stem("daemon", 10)
+    jni_lib = _pick_alpha_stem("jni", 10)
+    adbroot_lib = _pick_alpha_stem("helper", 10)
+    uri_scheme = _pick_alpha_stem("scheme", 8, prefix="app")
+    return {
+        "ksud_so": f"lib{ksud_stem}.so",
+        "jni_lib": jni_lib,
+        "jni_so": f"lib{jni_lib}.so",
+        "adbroot_lib": adbroot_lib,
+        "adbroot_so": f"lib{adbroot_lib}.so",
+        "app_class": "CoreApplication",
+        "uri_scheme": uri_scheme,
+    }
+
+
+def _prune_empty_parents(path: Path, stop_at: Path) -> None:
+    cur = path
+    stop_resolved = stop_at.resolve()
+    while cur.exists() and cur.resolve() != stop_resolved:
+        try:
+            cur.rmdir()
+        except OSError:
+            break
+        cur = cur.parent
+
+
+def _relocate_package_dir(src_root: Path, old_pkg: str, new_pkg: str) -> bool:
+    """Relocate src_root/<old_pkg_path>/** to src_root/<new_pkg_path>/** safely."""
+    if old_pkg == new_pkg:
+        return False
+    old_dir = src_root.joinpath(*old_pkg.split("."))
+    if not old_dir.is_dir():
+        return False
+
+    new_dir = src_root.joinpath(*new_pkg.split("."))
+    with tempfile.TemporaryDirectory(dir=str(src_root)) as staging_str:
+        staging = Path(staging_str) / "payload"
+        shutil.move(str(old_dir), str(staging))
+        _prune_empty_parents(old_dir.parent, src_root)
+        new_dir.parent.mkdir(parents=True, exist_ok=True)
+        if new_dir.exists():
+            for child in staging.iterdir():
+                shutil.move(str(child), str(new_dir / child.name))
+        else:
+            shutil.move(str(staging), str(new_dir))
+    return True
+
+
+def prepare_kernelsu(
+    src: Path,
+    *,
+    ksu_package: str | None = None,
+    ksu_label: str | None = None,
+) -> None:
+    """Apply full namespace, JNI, CMake, and manifest customization when CUSTOM_KSU_PACKAGE is set."""
+    ksu_pkg, ksu_lbl, _, _ = resolve_stealth_identities(
+        ksu_package=ksu_package,
+        ksu_label=ksu_label,
+    )
+    if ksu_pkg == DEFAULT_KSU_PACKAGE and ksu_lbl == DEFAULT_KSU_LABEL:
+        log("kernelsu: default package/label configured; keeping stock upstream source tree")
+        return
+
+    names = derive_ksu_stealth_names(ksu_pkg)
+    late_load_rs = src / "userspace" / "ksud" / "src" / "late_load.rs"
+    app_dir = src / "manager" / "app"
+    if not late_load_rs.is_file() and not app_dir.is_dir():
+        raise HardeningError(f"Expected KernelSU userspace or manager tree under {src}")
+
+    if ksu_pkg != DEFAULT_KSU_PACKAGE and late_load_rs.is_file():
+        rs_txt = late_load_rs.read_text(encoding="utf-8")
+        old_target = "{package_name}/me.weishu.kernelsu.ui.MainActivity"
+        new_target = f"{{package_name}}/{ksu_pkg}.ui.MainActivity"
+        if old_target not in rs_txt:
+            raise HardeningError("Expected MainActivity component target in userspace/ksud/src/late_load.rs")
+        rs_txt = rs_txt.replace(old_target, new_target)
+        if DEFAULT_KSU_PACKAGE in rs_txt:
+            raise HardeningError("Residual default package remained in userspace/ksud/src/late_load.rs")
+        late_load_rs.write_text(rs_txt, encoding="utf-8")
+
+    if ksu_pkg == DEFAULT_KSU_PACKAGE or not app_dir.is_dir():
+        log("kernelsu: completed source customization")
+        return
+
+    main_dir = app_dir / "src" / "main"
+    gradle_kts = app_dir / "build.gradle.kts"
+    manifest_xml = main_dir / "AndroidManifest.xml"
+    cmake_txt_path = main_dir / "cpp" / "CMakeLists.txt"
+    jni_cc_path = main_dir / "cpp" / "jni.cc"
+    for req in (gradle_kts, manifest_xml, cmake_txt_path, jni_cc_path):
+        if not req.is_file():
+            raise HardeningError(f"Missing required KernelSU Manager file: {req}")
+
+    # 1) Update manager/app/build.gradle.kts namespace & default identity constants
+    g_txt = gradle_kts.read_text(encoding="utf-8")
+    g_txt, n_ns = re.subn(
+        r'namespace\s*=\s*"me\.weishu\.kernelsu"',
+        f'namespace = "{ksu_pkg}"',
+        g_txt,
+        count=1,
+    )
+    if n_ns != 1:
+        raise HardeningError("Failed to update android.namespace in manager/app/build.gradle.kts")
+    g_txt = g_txt.replace('"me.weishu.kernelsu.pr"', f'"{ksu_pkg}.pr"').replace(
+        '"me.weishu.kernelsu"', f'"{ksu_pkg}"'
+    )
+    if ksu_lbl != DEFAULT_KSU_LABEL:
+        g_txt = g_txt.replace('else "KernelSU"', f'else "{ksu_lbl}"')
+    gradle_kts.write_text(g_txt, encoding="utf-8")
+
+    # 2) Sanitize AndroidManifest.xml: Application class, zygotePreloadName, unused Magica components,
+    #    external deep-link / zip VIEW intent-filters, and theme names.
+    m_txt = manifest_xml.read_text(encoding="utf-8")
+    m_txt, n_app_cls = m_txt.replace(
+        'android:name=".KernelSUApplication"',
+        f'android:name=".{names["app_class"]}"',
+    ), m_txt.count('android:name=".KernelSUApplication"')
+    if n_app_cls != 1:
+        raise HardeningError("Expected android:name=\".KernelSUApplication\" in AndroidManifest.xml")
+
+    m_txt, n_zygote = re.subn(
+        r'\s+android:zygotePreloadName="[^"]+"',
+        "",
+        m_txt,
+    )
+    if n_zygote != 1:
+        raise HardeningError("Expected android:zygotePreloadName attribute in AndroidManifest.xml")
+
+    m_txt = re.sub(
+        r'\s*<uses-permission\s+android:name="android\.permission\.RECEIVE_BOOT_COMPLETED"\s*/>\s*',
+        "\n",
+        m_txt,
+    )
+    m_txt, n_magica_svc = re.subn(
+        r'\s*<service\b[^>]*android:name="\.magica\.MagicaService"[^>]*(?:/>|>[\s\S]*?</service>)\s*',
+        "\n",
+        m_txt,
+    )
+    if n_magica_svc < 1:
+        raise HardeningError("Expected .magica.MagicaService in AndroidManifest.xml")
+
+    m_txt, n_magica_rcv = re.subn(
+        r'\s*<receiver\b[^>]*android:name="\.magica\.BootCompletedReceiver"[^>]*(?:/>|>[\s\S]*?</receiver>)\s*',
+        "\n",
+        m_txt,
+    )
+    if n_magica_rcv < 1:
+        raise HardeningError("Expected .magica.BootCompletedReceiver in AndroidManifest.xml")
+
+    stripped_filters = 0
+
+    def _filter_intent_block(match: re.Match[str]) -> str:
+        nonlocal stripped_filters
+        block = match.group(0)
+        if 'android:scheme="ksu"' in block or "application/zip" in block:
+            stripped_filters += 1
+            return ""
+        return block
+
+    m_txt = re.sub(r"\s*<intent-filter>[\s\S]*?</intent-filter>", _filter_intent_block, m_txt)
+    if stripped_filters < 3:
+        raise HardeningError(
+            f"Expected at least 3 external VIEW/deep-link intent-filters in AndroidManifest.xml, stripped {stripped_filters}"
+        )
+    if "android.intent.action.MAIN" not in m_txt or "android.intent.category.LAUNCHER" not in m_txt:
+        raise HardeningError("MAIN/LAUNCHER intent-filter missing after AndroidManifest.xml sanitization")
+
+    m_txt, n_theme = m_txt.replace("Theme.KernelSU", "Theme.AppBase"), m_txt.count("Theme.KernelSU")
+    if n_theme < 3:
+        raise HardeningError("Expected Theme.KernelSU style references in AndroidManifest.xml")
+    manifest_xml.write_text(m_txt, encoding="utf-8")
+
+    # 3) Rename Theme.KernelSU -> Theme.AppBase in res/values*/themes.xml
+    theme_files_updated = 0
+    res_dir = main_dir / "res"
+    if res_dir.is_dir():
+        for tfile in sorted(res_dir.glob("values*/themes.xml")):
+            ttxt = tfile.read_text(encoding="utf-8")
+            if "Theme.KernelSU" in ttxt:
+                tfile.write_text(ttxt.replace("Theme.KernelSU", "Theme.AppBase"), encoding="utf-8")
+                theme_files_updated += 1
+    if theme_files_updated < 1:
+        raise HardeningError("Expected at least 1 res/values*/themes.xml containing Theme.KernelSU")
+
+    # 4) Patch CMakeLists.txt, jni.cc, and logging.h
+    c_txt = cmake_txt_path.read_text(encoding="utf-8")
+    c_txt, n_c_jni = re.subn(r"\bkernelsu\b", names["jni_lib"], c_txt)
+    c_txt, n_c_adb = re.subn(r"\badbroot\b(?!\.cc)", names["adbroot_lib"], c_txt)
+    if n_c_jni < 3 or n_c_adb < 2:
+        raise HardeningError("Unexpected CMakeLists.txt target layout in KernelSU Manager")
+    cmake_txt_path.write_text(c_txt, encoding="utf-8")
+
+    j_txt = jni_cc_path.read_text(encoding="utf-8")
+    # Remove unused AppZygotePreload native bootstrap helper
+    j_txt = re.sub(
+        r"int\s+fork_dont_care_and_exec_ksud\s*\([^)]*\)\s*\{[\s\S]*?\Z",
+        "",
+        j_txt,
+    )
+    mangled_pkg = jni_mangle_package(ksu_pkg)
+    slashed_pkg = ksu_pkg.replace(".", "/")
+    j_txt, n_jni_fn = j_txt.replace(
+        "Java_me_weishu_kernelsu_",
+        f"Java_{mangled_pkg}_",
+    ), j_txt.count("Java_me_weishu_kernelsu_")
+    j_txt, n_jni_cls = j_txt.replace(
+        "me/weishu/kernelsu/",
+        f"{slashed_pkg}/",
+    ), j_txt.count("me/weishu/kernelsu/")
+    if n_jni_fn < 10 or n_jni_cls < 2:
+        raise HardeningError(
+            f"Unexpected JNI symbol/class count in jni.cc (functions={n_jni_fn}, classes={n_jni_cls})"
+        )
+    jni_cc_path.write_text(j_txt, encoding="utf-8")
+
+    logging_h = main_dir / "cpp" / "logging.h"
+    if logging_h.is_file():
+        ltxt = logging_h.read_text(encoding="utf-8")
+        if '"KernelSU"' in ltxt:
+            logging_h.write_text(ltxt.replace('"KernelSU"', '"CoreRuntime"'), encoding="utf-8")
+
+    # 5) Replace magica Java classes with minimal unexported sync stubs & rename Application class
+    old_java_pkg_dir = main_dir / "java" / "me" / "weishu" / "kernelsu"
+    magica_dir = old_java_pkg_dir / "magica"
+    if magica_dir.is_dir():
+        shutil.rmtree(magica_dir)
+    sync_dir = old_java_pkg_dir / "sync"
+    sync_dir.mkdir(parents=True, exist_ok=True)
+    (sync_dir / "BootSyncReceiver.java").write_text(
+        f"package {ksu_pkg}.sync;\n\n"
+        "import android.content.BroadcastReceiver;\n"
+        "import android.content.Context;\n"
+        "import android.content.Intent;\n\n"
+        "public class BootSyncReceiver extends BroadcastReceiver {\n"
+        "    @Override\n"
+        "    public void onReceive(Context context, Intent intent) {\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (sync_dir / "BootSyncService.java").write_text(
+        f"package {ksu_pkg}.sync;\n\n"
+        "import android.app.Service;\n"
+        "import android.content.Intent;\n"
+        "import android.os.Binder;\n"
+        "import android.os.IBinder;\n\n"
+        "public class BootSyncService extends Service {\n"
+        "    @Override\n"
+        "    public IBinder onBind(Intent intent) {\n"
+        "        return new Binder();\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    old_app_kt = old_java_pkg_dir / "KernelSUApplication.kt"
+    if not old_app_kt.is_file():
+        raise HardeningError(f"Missing {old_app_kt}")
+    old_app_kt.rename(old_java_pkg_dir / f"{names['app_class']}.kt")
+
+    for src_set in (
+        app_dir / "src" / "main" / "java",
+        app_dir / "src" / "main" / "aidl",
+        app_dir / "src" / "test" / "java",
+        app_dir / "src" / "androidTest" / "java",
+    ):
+        if src_set.is_dir():
+            _relocate_package_dir(src_set, DEFAULT_KSU_PACKAGE, ksu_pkg)
+
+    # 6) Rewrite package/imports/references across all Kotlin, Java, AIDL, and ProGuard files
+    for code_path in sorted((app_dir / "src").rglob("*")):
+        if not code_path.is_file() or code_path.suffix not in (".kt", ".java", ".aidl"):
+            continue
+        ctxt = code_path.read_text(encoding="utf-8")
+        updated = (
+            ctxt.replace("me.weishu.kernelsu.magica.BootCompletedReceiver", f"{ksu_pkg}.sync.BootSyncReceiver")
+            .replace("me.weishu.kernelsu.magica.MagicaService", f"{ksu_pkg}.sync.BootSyncService")
+            .replace("BootCompletedReceiver", "BootSyncReceiver")
+            .replace("MagicaService", "BootSyncService")
+            .replace("KernelSUApplication", names["app_class"])
+            .replace(DEFAULT_KSU_PACKAGE, ksu_pkg)
+        )
+        if updated != ctxt:
+            code_path.write_text(updated, encoding="utf-8")
+
+    proguard_pro = app_dir / "proguard-rules.pro"
+    if proguard_pro.is_file():
+        ptxt = proguard_pro.read_text(encoding="utf-8")
+        if DEFAULT_KSU_PACKAGE in ptxt:
+            proguard_pro.write_text(ptxt.replace(DEFAULT_KSU_PACKAGE, ksu_pkg), encoding="utf-8")
+
+    # 7) Targeted library, User-Agent, and URI scheme updates in relocated sources
+    new_java_pkg_dir = (main_dir / "java").joinpath(*ksu_pkg.split("."))
+    app_kt = new_java_pkg_dir / f"{names['app_class']}.kt"
+    app_txt = app_kt.read_text(encoding="utf-8")
+    app_txt = re.sub(
+        r'"KernelSU/\$\{BuildConfig\.VERSION_CODE\}"',
+        '"okhttp/4.12.0"',
+        app_txt,
+    )
+    app_kt.write_text(app_txt, encoding="utf-8")
+
+    natives_kt = new_java_pkg_dir / "Natives.kt"
+    ntxt = natives_kt.read_text(encoding="utf-8")
+    ntxt, n_load = ntxt.replace(
+        'System.loadLibrary("kernelsu")',
+        f'System.loadLibrary("{names["jni_lib"]}")',
+    ), ntxt.count('System.loadLibrary("kernelsu")')
+    if n_load != 1:
+        raise HardeningError("Expected System.loadLibrary(\"kernelsu\") in Natives.kt")
+    natives_kt.write_text(ntxt, encoding="utf-8")
+
+    ksu_cli_kt = new_java_pkg_dir / "ui" / "util" / "KsuCli.kt"
+    ktxt = ksu_cli_kt.read_text(encoding="utf-8")
+    if '"libksud.so"' not in ktxt or '"libadbroot.so"' not in ktxt:
+        raise HardeningError("Expected libksud.so and libadbroot.so references in KsuCli.kt")
+    ktxt = (
+        ktxt.replace('"libksud.so"', f'"{names["ksud_so"]}"')
+        .replace('"libadbroot.so"', f'"{names["adbroot_so"]}"')
+        .replace('"kernelsu-tmp-lkm.ko"', '"work-tmp-lkm.ko"')
+    )
+    ksu_cli_kt.write_text(ktxt, encoding="utf-8")
+
+    for scheme_rel in (
+        Path("ui/navigation3/IntentDispatcher.kt"),
+        Path("ui/util/module/Shortcut.kt"),
+    ):
+        sfile = new_java_pkg_dir / scheme_rel
+        if not sfile.is_file():
+            raise HardeningError(f"Missing expected URI scheme file: {sfile}")
+        stxt = sfile.read_text(encoding="utf-8")
+        if 'SCHEME_KSU = "ksu"' not in stxt:
+            raise HardeningError(f"Expected SCHEME_KSU = \"ksu\" in {scheme_rel}")
+        sfile.write_text(
+            stxt.replace('SCHEME_KSU = "ksu"', f'SCHEME_KSU = "{names["uri_scheme"]}"'),
+            encoding="utf-8",
+        )
+
+    # 8) Post-patch completeness verification across manager/app/src/main
+    forbidden_main_tokens = (
+        DEFAULT_KSU_PACKAGE,
+        "me/weishu/kernelsu",
+        "me_weishu_kernelsu",
+        "KernelSUApplication",
+        "AppZygotePreload",
+        "MagicaService",
+        "BootCompletedReceiver",
+        "libksud.so",
+        "libadbroot.so",
+        'System.loadLibrary("kernelsu")',
+        "Theme.KernelSU",
+        'android:scheme="ksu"',
+    )
+    for check_path in sorted(main_dir.rglob("*")):
+        if not check_path.is_file() or check_path.suffix not in (
+            ".kt",
+            ".java",
+            ".aidl",
+            ".xml",
+            ".cc",
+            ".h",
+            ".txt",
+        ):
+            continue
+        if check_path.parent.name.startswith("values") and check_path.name == "strings.xml":
+            continue
+        content = check_path.read_text(encoding="utf-8")
+        for tok in forbidden_main_tokens:
+            if tok in content:
+                raise HardeningError(
+                    f"Residual default identifier {tok!r} remained in {check_path.relative_to(src)}"
+                )
+    if (main_dir / "java" / "me").exists() or (main_dir / "aidl" / "me").exists():
+        raise HardeningError("Residual me/ package directory still present under manager/app/src/main")
+
+    log(
+        "kernelsu: applied deep namespace, JNI, native-library, and manifest customization "
+        "(custom_identity=true)"
+    )
+
+
 def _is_binary_artifact(path: Path) -> bool:
     low = path.name.lower()
     if low.endswith(BINARY_EXTENSIONS):
@@ -526,12 +971,14 @@ def prepare_oplus_multi_root(
             )
 
     if ksu_pkg != DEFAULT_KSU_PACKAGE:
-        manifest_txt, n_qpkg = manifest_txt.replace(
-            f'<package android:name="{DEFAULT_KSU_PACKAGE}"',
-            f'<package android:name="{ksu_pkg}"',
-        ), manifest_txt.count(f'<package android:name="{DEFAULT_KSU_PACKAGE}"')
-        if n_qpkg < 1:
-            raise HardeningError("KernelSU <queries> entry not found in AndroidManifest.xml")
+        manifest_txt, n_qblock = re.subn(
+            r"<queries>[\s\S]*?</queries>",
+            f'<queries>\n        <package android:name="{ksu_pkg}" />\n    </queries>',
+            manifest_txt,
+            count=1,
+        )
+        if n_qblock < 1:
+            raise HardeningError("KernelSU <queries> block not found in AndroidManifest.xml")
 
     if oplus_lbl != DEFAULT_OPLUS_LABEL:
         manifest_txt, n_mlbl = manifest_txt.replace(
@@ -542,14 +989,6 @@ def prepare_oplus_multi_root(
             raise HardeningError("Default application/activity label not found in AndroidManifest.xml")
 
     if oplus_pkg != DEFAULT_OPLUS_PACKAGE:
-        # Expand relative class names (.MainActivity, .WirelessDebugService, etc.) before changing manifest package
-        manifest_txt, n_rel = re.subn(
-            r'android:name="\.([A-Za-z0-9_$]+)"',
-            f'android:name="{DEFAULT_OPLUS_PACKAGE}.\\1"',
-            manifest_txt,
-        )
-        if n_rel < 2:
-            raise HardeningError("Expected relative component class names in AndroidManifest.xml")
         manifest_txt, n_mpkg = re.subn(
             rf'\bpackage="{re.escape(DEFAULT_OPLUS_PACKAGE)}"',
             f'package="{oplus_pkg}"',
@@ -704,26 +1143,75 @@ def prepare_oplus_multi_root(
     if oplus_lbl != DEFAULT_OPLUS_LABEL:
         java_txt = java_txt.replace(f'label("{DEFAULT_OPLUS_LABEL}",', f'label("{oplus_lbl}",')
 
+    # 4e-2. Upgrade post-run developer-options cleanup to disable wireless/USB debugging cleanly without Settings UI prompts
+    java_txt = java_txt.replace(
+        '"提权成功后自动关闭开发者选项"',
+        '"提权成功后自动关闭开发者选项与无线/USB调试"',
+    )
+    if re.search(r"private\s+void\s+disableDeveloperOptionsIfEnabled\s*\(\s*String\[\]\s+baseEnv\s*\)\s*\{", java_txt):
+        java_txt = _replace_java_method_body(
+            java_txt,
+            r"private\s+void\s+disableDeveloperOptionsIfEnabled\s*\(\s*String\[\]\s+baseEnv\s*\)\s*\{",
+            '        if (!prefs.getBoolean("auto_disable_devopts", false))\n'
+            "            return;\n"
+            '        append("[*] 自动关闭开发者选项与无线/USB调试…");\n'
+            '        String cmd = "settings put global development_settings_enabled 0"\n'
+            '                + " >/dev/null 2>&1; echo DEVOPTS_RC=$?; "\n'
+            '                + "echo -n \'devopts=\'; settings get global development_settings_enabled; "\n'
+            '                + "( trap \'\' HUP TERM INT; sleep 0.5; "\n'
+            '                + "settings put global adb_wifi_enabled 0 >/dev/null 2>&1; "\n'
+            '                + "settings put global adb_enabled 0 >/dev/null 2>&1; "\n'
+            '                + "setprop ctl.stop adbd >/dev/null 2>&1 ) </dev/null >/dev/null 2>&1 &";\n'
+            "        String out;\n"
+            "        try {\n"
+            '            out = Shz.exec(new String[]{"/system/bin/sh", "-c", cmd}, baseEnv, "/");\n'
+            "        } catch (Throwable t) {\n"
+            '            out = "__ERR__" + t;\n'
+            "        }\n"
+            "        append(out);\n"
+            '        if (out.contains("devopts=0"))\n'
+            '            append("[+] 开发者选项与无线/USB调试已自动关闭");\n'
+            "        else\n"
+            '            append("[!] 关闭开发者选项失败");',
+        )
+
+    if ksu_pkg != DEFAULT_KSU_PACKAGE or oplus_pkg != DEFAULT_OPLUS_PACKAGE:
+        java_txt = java_txt.replace(
+            'prefs.getBoolean("auto_disable_devopts", false)',
+            'prefs.getBoolean("auto_disable_devopts", true)',
+        ).replace(
+            'prefs.getBoolean("allow_shell", true)',
+            'prefs.getBoolean("allow_shell", false)',
+        )
+
+    ksu_names = derive_ksu_stealth_names(ksu_pkg)
+    if ksu_pkg != DEFAULT_KSU_PACKAGE:
+        java_txt = re.sub(r"\blibksud\.so\b", ksu_names["ksud_so"], java_txt)
+
     new_opens, new_closes = _count_java_braces(java_txt)
     if new_opens != new_closes:
         raise HardeningError(f"Patched MainActivity.java brace mismatch: {new_opens} != {new_closes}")
 
     main_java.write_text(java_txt, encoding="utf-8")
 
-    # 4f. Update broadcast actions in WirelessDebugService / WirelessPairReceiver when Oplus package is customized
+    # 4f. Relocate Java package directory & rewrite com.littlecodesauce.oplusroot when Oplus package is customized
     if oplus_pkg != DEFAULT_OPLUS_PACKAGE:
         for wfile_name in ("WirelessDebugService.java", "WirelessPairReceiver.java"):
             wfile = pkg_src_dir / wfile_name
-            if not wfile.is_file():
-                continue
-            wtxt = wfile.read_text(encoding="utf-8")
-            old_prefix = f'"{DEFAULT_OPLUS_PACKAGE}.WADB_'
-            new_prefix = f'"{oplus_pkg}.WADB_'
-            if old_prefix not in wtxt:
-                raise HardeningError(f"Expected {old_prefix} constant in {wfile_name}")
-            wfile.write_text(wtxt.replace(old_prefix, new_prefix), encoding="utf-8")
+            if wfile.is_file() and f'"{DEFAULT_OPLUS_PACKAGE}.WADB_' not in wfile.read_text(encoding="utf-8"):
+                raise HardeningError(f"Expected {DEFAULT_OPLUS_PACKAGE}.WADB_ constant in {wfile_name}")
 
-    # 4g. Synchronize custom KernelSU package across assets/*.sh, assets/*.json, and native C tools
+        src_java_root = src / "apk-multi" / "src"
+        if not _relocate_package_dir(src_java_root, DEFAULT_OPLUS_PACKAGE, oplus_pkg):
+            raise HardeningError("Failed to relocate default Java package directory in apk-multi/src")
+        pkg_src_dir = src_java_root.joinpath(*oplus_pkg.split("."))
+        main_java = pkg_src_dir / "MainActivity.java"
+        for jfile in sorted(pkg_src_dir.rglob("*.java")):
+            jtxt = jfile.read_text(encoding="utf-8")
+            if DEFAULT_OPLUS_PACKAGE in jtxt:
+                jfile.write_text(jtxt.replace(DEFAULT_OPLUS_PACKAGE, oplus_pkg), encoding="utf-8")
+
+    # 4g. Synchronize custom KernelSU package & ksud library filename across assets/*.sh, assets/*.json, and native C tools
     if ksu_pkg != DEFAULT_KSU_PACKAGE:
         assets_dir = src / "apk-multi" / "assets"
         if assets_dir.is_dir():
@@ -731,8 +1219,13 @@ def prepare_oplus_multi_root(
                 if not apath.is_file() or apath.suffix not in (".sh", ".json"):
                     continue
                 atxt = apath.read_text(encoding="utf-8")
-                if DEFAULT_KSU_PACKAGE in atxt:
-                    apath.write_text(atxt.replace(DEFAULT_KSU_PACKAGE, ksu_pkg), encoding="utf-8")
+                updated_atxt = re.sub(
+                    r"\blibksud\.so\b",
+                    ksu_names["ksud_so"],
+                    atxt.replace(DEFAULT_KSU_PACKAGE, ksu_pkg),
+                )
+                if updated_atxt != atxt:
+                    apath.write_text(updated_atxt, encoding="utf-8")
 
         for rel_c in (
             "third_party/CVE-2026-98260-timer/timer.c",
@@ -772,6 +1265,10 @@ def prepare_oplus_multi_root(
                 raise HardeningError(
                     f"Forbidden updater token {marker!r} still present in {path.relative_to(src)}"
                 )
+        if oplus_pkg != DEFAULT_OPLUS_PACKAGE and b"littlecodesauce" in raw:
+            raise HardeningError(
+                f"Residual default package identifier remained in {path.relative_to(src)}"
+            )
 
     # 5. Prepare audited libadb.so JNI C++ sources from RikkaApps/Shizuku if requested
     if shizuku_jni is not None and adb_jni_out is not None:
@@ -970,11 +1467,18 @@ def repack_kernelsu_apk(
     ksud_arm64: Path,
     ksud_x86_64: Path,
     output_apk: Path,
+    *,
+    ksu_package: str | None = None,
 ) -> None:
     """Inject freshly built ksud binaries into unsigned Manager APK and strip placeholder signatures."""
     for p in (input_apk, ksud_arm64, ksud_x86_64):
         if not p.is_file() or p.stat().st_size == 0:
             raise HardeningError(f"Missing or empty input: {p}")
+
+    ksu_pkg, _, _, _ = resolve_stealth_identities(ksu_package=ksu_package)
+    ksu_names = derive_ksu_stealth_names(ksu_pkg)
+    target_ksud_so = ksu_names["ksud_so"]
+    target_jni_so = ksu_names["jni_so"]
 
     allowed_arches = {"arm64-v8a", "x86_64"}
     ksud_map = {
@@ -996,7 +1500,11 @@ def repack_kernelsu_apk(
                 parts = name.split("/")
                 if len(parts) >= 3 and parts[1] not in allowed_arches:
                     continue
-                if name.endswith("/libksud.so") and len(parts) >= 3 and parts[1] in ksud_map:
+                if (
+                    name.endswith(("/libksud.so", f"/{target_ksud_so}"))
+                    and len(parts) >= 3
+                    and parts[1] in ksud_map
+                ):
                     continue
             data = zin.read(name)
             cloned = zipfile.ZipInfo(filename=name, date_time=info.date_time)
@@ -1009,7 +1517,7 @@ def repack_kernelsu_apk(
             zout.writestr(cloned, data)
 
         for arch in ("arm64-v8a", "x86_64"):
-            entry = zipfile.ZipInfo(filename=f"lib/{arch}/libksud.so")
+            entry = zipfile.ZipInfo(filename=f"lib/{arch}/{target_ksud_so}")
             entry.compress_type = zipfile.ZIP_DEFLATED
             zout.writestr(entry, ksud_map[arch])
 
@@ -1018,15 +1526,21 @@ def repack_kernelsu_apk(
         for req in (
             "AndroidManifest.xml",
             "classes.dex",
-            "lib/arm64-v8a/libksud.so",
-            "lib/arm64-v8a/libkernelsu.so",
-            "lib/x86_64/libksud.so",
-            "lib/x86_64/libkernelsu.so",
+            f"lib/arm64-v8a/{target_ksud_so}",
+            f"lib/arm64-v8a/{target_jni_so}",
+            f"lib/x86_64/{target_ksud_so}",
+            f"lib/x86_64/{target_jni_so}",
         ):
             if req not in names:
                 raise HardeningError(f"Repacked KernelSU APK missing {req}")
         if any(n.startswith("lib/riscv64/") for n in names):
             raise HardeningError("Repacked KernelSU APK still contains unfiltered lib/riscv64/ entries")
+        if ksu_pkg != DEFAULT_KSU_PACKAGE:
+            for legacy_so in ("libksud.so", "libkernelsu.so", "libadbroot.so"):
+                if any(n.endswith(f"/{legacy_so}") for n in names):
+                    raise HardeningError(
+                        f"Repacked custom-packaged APK still contains default library {legacy_so}"
+                    )
     log(f"repacked unsigned KernelSU Manager APK -> {output_apk}")
 
 
@@ -1037,7 +1551,13 @@ def _assert_apk_unsigned(zf: zipfile.ZipFile, label: str) -> None:
             raise HardeningError(f"{label} should be unsigned in build job, found {name}")
 
 
-def verify_artifact(target: str, path: Path) -> None:
+def verify_artifact(
+    target: str,
+    path: Path,
+    *,
+    ksu_package: str | None = None,
+    oplus_package: str | None = None,
+) -> None:
     if not path.is_file() or path.stat().st_size == 0:
         raise HardeningError(f"Artifact missing or empty: {path}")
 
@@ -1062,6 +1582,10 @@ def verify_artifact(target: str, path: Path) -> None:
         log(f"verified HookEuicc unsigned APK: {path}")
 
     elif target == "oplus-multi-root":
+        ksu_pkg, _, oplus_pkg, _ = resolve_stealth_identities(
+            ksu_package=ksu_package,
+            oplus_package=oplus_package,
+        )
         with zipfile.ZipFile(path, "r") as zf:
             _assert_apk_unsigned(zf, "Oplus Multi Root APK")
             names = set(zf.namelist())
@@ -1096,6 +1620,18 @@ def verify_artifact(target: str, path: Path) -> None:
                             raise HardeningError(
                                 f"Forbidden updater marker {marker!r} found in {name}"
                             )
+                    if oplus_pkg != DEFAULT_OPLUS_PACKAGE and b"littlecodesauce" in dex_bytes:
+                        raise HardeningError(
+                            f"Residual default package marker found in {name}"
+                        )
+                    if ksu_pkg != DEFAULT_KSU_PACKAGE:
+                        for kmarker in (b"me.weishu.kernelsu", b"libksud.so"):
+                            if kmarker in dex_bytes:
+                                raise HardeningError(
+                                    f"Residual default manager marker {kmarker!r} found in {name}"
+                                )
+            if oplus_pkg != DEFAULT_OPLUS_PACKAGE and b"littlecodesauce" in zf.read("AndroidManifest.xml"):
+                raise HardeningError("Residual default package marker found in AndroidManifest.xml")
         log(f"verified hardened Oplus Multi Root unsigned APK: {path}")
 
     elif target == "rezygisk":
@@ -1129,11 +1665,42 @@ def verify_artifact(target: str, path: Path) -> None:
         log(f"verified Vector Zygisk module zip: {path}")
 
     elif target == "kernelsu-unsigned":
+        ksu_pkg, _, _, _ = resolve_stealth_identities(ksu_package=ksu_package)
+        ksu_names = derive_ksu_stealth_names(ksu_pkg)
         with zipfile.ZipFile(path, "r") as zf:
             names = set(zf.namelist())
-            for req in ("AndroidManifest.xml", "classes.dex", "lib/arm64-v8a/libkernelsu.so"):
+            for req in (
+                "AndroidManifest.xml",
+                "classes.dex",
+                f"lib/arm64-v8a/{ksu_names['jni_so']}",
+                f"lib/arm64-v8a/{ksu_names['adbroot_so']}",
+            ):
                 if req not in names:
                     raise HardeningError(f"KernelSU Manager APK missing {req}")
+            if ksu_pkg != DEFAULT_KSU_PACKAGE:
+                for legacy_so in ("libkernelsu.so", "libksud.so", "libadbroot.so"):
+                    if any(n.endswith(f"/{legacy_so}") for n in names):
+                        raise HardeningError(
+                            f"Custom-packaged KernelSU Manager APK still contains {legacy_so}"
+                        )
+                forbidden_apk_markers = (
+                    b"me.weishu.kernelsu",
+                    b"me/weishu/kernelsu",
+                    b"KernelSUApplication",
+                    b"AppZygotePreload",
+                    b"MagicaService",
+                    b"libksud.so",
+                    b"libkernelsu.so",
+                    b"libadbroot.so",
+                )
+                for entry_name in sorted(names):
+                    if entry_name == "AndroidManifest.xml" or entry_name.endswith(".dex"):
+                        payload = zf.read(entry_name)
+                        for marker in forbidden_apk_markers:
+                            if marker in payload:
+                                raise HardeningError(
+                                    f"Residual default identifier {marker!r} found in {entry_name}"
+                                )
         log(f"verified KernelSU Gradle Manager APK: {path}")
 
     else:
@@ -1145,7 +1712,11 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     p_prep = sub.add_parser("prepare", help="Apply pre-build hardening & binary purge")
-    p_prep.add_argument("--target", choices=("hookeuicc", "oplus-multi-root", "vector"), required=True)
+    p_prep.add_argument(
+        "--target",
+        choices=("hookeuicc", "oplus-multi-root", "vector", "kernelsu"),
+        required=True,
+    )
     p_prep.add_argument("--src", type=Path, required=True)
     p_prep.add_argument("--libxposed-jar", type=Path, default=None)
     p_prep.add_argument("--shizuku-jni", type=Path, default=None)
@@ -1162,7 +1733,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_id.add_argument(
         "--field",
-        choices=("ksu-package", "ksu-name", "oplus-package", "oplus-name"),
+        choices=(
+            "ksu-package",
+            "ksu-name",
+            "oplus-package",
+            "oplus-name",
+            "ksu-ksud-so",
+            "ksu-jni-so",
+            "ksu-adbroot-so",
+        ),
         required=True,
     )
 
@@ -1182,6 +1761,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ksu.add_argument("--ksud-arm64", type=Path, required=True)
     p_ksu.add_argument("--ksud-x86-64", type=Path, required=True)
     p_ksu.add_argument("--output-apk", type=Path, required=True)
+    p_ksu.add_argument("--ksu-package", default=None)
 
     p_ver = sub.add_parser("verify-artifact", help="Verify built unsigned/module artifact")
     p_ver.add_argument(
@@ -1189,6 +1769,8 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("hookeuicc", "oplus-multi-root", "rezygisk", "vector", "kernelsu-unsigned"),
         required=True,
     )
+    p_ver.add_argument("--ksu-package", default=None)
+    p_ver.add_argument("--oplus-package", default=None)
     p_ver.add_argument("path", type=Path)
     return p
 
@@ -1215,13 +1797,23 @@ def main(argv: list[str] | None = None) -> int:
                 if args.cert_der_file is None:
                     raise HardeningError("--cert-der-file is required for --target vector")
                 prepare_vector(args.src, args.cert_der_file)
+            elif args.target == "kernelsu":
+                prepare_kernelsu(
+                    args.src,
+                    ksu_package=args.ksu_package,
+                    ksu_label=args.ksu_label,
+                )
         elif args.cmd == "resolve-identity":
             ksu_pkg, ksu_lbl, oplus_pkg, oplus_lbl = resolve_stealth_identities()
+            ksu_names = derive_ksu_stealth_names(ksu_pkg)
             lookup = {
                 "ksu-package": ksu_pkg,
                 "ksu-name": ksu_lbl,
                 "oplus-package": oplus_pkg,
                 "oplus-name": oplus_lbl,
+                "ksu-ksud-so": ksu_names["ksud_so"],
+                "ksu-jni-so": ksu_names["jni_so"],
+                "ksu-adbroot-so": ksu_names["adbroot_so"],
             }
             print(lookup[args.field])
         elif args.cmd == "fetch-maven-aar":
@@ -1229,9 +1821,20 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "repack-vector-zip":
             repack_vector_zip(args.input_zip, args.manager_apk, args.daemon_apk, args.output_zip)
         elif args.cmd == "repack-kernelsu-apk":
-            repack_kernelsu_apk(args.input_apk, args.ksud_arm64, args.ksud_x86_64, args.output_apk)
+            repack_kernelsu_apk(
+                args.input_apk,
+                args.ksud_arm64,
+                args.ksud_x86_64,
+                args.output_apk,
+                ksu_package=args.ksu_package,
+            )
         elif args.cmd == "verify-artifact":
-            verify_artifact(args.target, args.path)
+            verify_artifact(
+                args.target,
+                args.path,
+                ksu_package=args.ksu_package,
+                oplus_package=args.oplus_package,
+            )
     except HardeningError as exc:
         print(f"::error::{exc}", file=sys.stderr)
         return 1
