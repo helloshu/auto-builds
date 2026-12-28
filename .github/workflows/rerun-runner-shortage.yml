@@ -4,7 +4,6 @@ on:
   workflow_run:
     workflows:
       - APK Signer Pro Auto Build
-      - Asspp Auto Build
       - Build CloudBox Android
       - Build CloudBox iOS
       - Build NoteSync
@@ -14,11 +13,9 @@ on:
       - DSH Desktop Auto Build
       - DSH Go Auto Build
       - FlowZ Auto Build
-      - Geranium Auto Build
       - HookEuicc Auto Build & Release
       - LibChecker Auto Build
       - MP Manager Auto Build
-      - MuffinStore Auto Build
       - OneDriveGUI Auto Build
       - Build SysLaunch
       - OPPO Health Export Auto Build
