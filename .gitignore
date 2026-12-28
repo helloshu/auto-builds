@@ -1,0 +1,14 @@
+# OS junk
+.DS_Store
+Thumbs.db
+
+# Build artifacts
+dist/
+artifacts/
+*.log
+
+# Node, Python & Rust temporary
+node_modules/
+target/
+__pycache__/
+*.py[cod]
