@@ -27,6 +27,8 @@ env:
   UPSTREAM_REPO: DEEIX-AI/Winc
   CARGO_INCREMENTAL: '0'
   CARGO_TERM_COLOR: always
+  # 显式关闭遥测注入，不启用官方更新通道
+  WINC_TELEMETRY_ENDPOINT: 'off'
 
 jobs:
   check-version:
@@ -58,7 +60,6 @@ jobs:
             exit 1
           fi
 
-          # 解析 Tag 对象（兼容 lightweight tag 与 annotated tag）为不可变 40 位 Commit SHA
           ENCODED_UPSTREAM_TAG="$(jq -rn --arg value "$UPSTREAM_TAG" '$value | @uri')"
           REF_JSON="$(gh api "repos/${UPSTREAM_REPO}/git/ref/tags/${ENCODED_UPSTREAM_TAG}")"
           OBJ_TYPE="$(jq -r '.object.type' <<<"$REF_JSON")"
@@ -165,9 +166,11 @@ jobs:
           - runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             arch_label: linux-x64
+            server_name: winc-server-Linux-x86_64
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             arch_label: linux-arm64
+            server_name: winc-server-Linux-aarch64
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout upstream source at pinned SHA
@@ -178,7 +181,7 @@ jobs:
           path: app-src
           persist-credentials: false
 
-      - name: Install Linux build dependencies
+      - name: Install Linux build and packaging dependencies
         run: |
           set -euo pipefail
           sudo apt-get update
@@ -192,7 +195,12 @@ jobs:
             libxkbcommon-dev \
             libxkbcommon-x11-dev \
             libwayland-dev \
-            libfontconfig1-dev
+            libfontconfig1-dev \
+            desktop-file-utils \
+            dpkg-dev \
+            file \
+            squashfs-tools \
+            patchelf
 
       - name: Setup Rust toolchain from upstream rust-toolchain.toml
         run: |
@@ -213,32 +221,41 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Build winc and winc-pty
+      - name: Build winc, winc-pty, winc-server, and icons
         working-directory: app-src
         env:
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          cargo build --release --locked --target "$TARGET" -p winc -p winc-pty
+          cargo build --release --locked --target "$TARGET" -p winc -p winc-pty -p winc-server
+          cargo xtask icons "target/${TARGET}/release/bundle/icons"
 
-      - name: Package portable archive
+      - name: Download pinned Linux packaging tools and package AppImage + deb
+        working-directory: app-src
         env:
-          VERSION: ${{ needs.check-version.outputs.version }}
+          GITHUB_TOKEN: ${{ github.token }}
           TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.check-version.outputs.version }}
           ARCH_LABEL: ${{ matrix.arch_label }}
         run: |
           set -euo pipefail
-          STAGE_DIR="stage/${APP_ID}-${VERSION}-${ARCH_LABEL}"
-          mkdir -p "$STAGE_DIR" release-assets
+          node release/linux/download-tools.mjs
+          bash release/linux/package.sh "$TARGET"
 
-          install -m 0755 "app-src/target/${TARGET}/release/winc" "$STAGE_DIR/winc"
-          install -m 0755 "app-src/target/${TARGET}/release/winc-pty" "$STAGE_DIR/winc-pty"
-          cp app-src/LICENSE app-src/NOTICE "$STAGE_DIR/"
+          mkdir -p ../release-assets
+          cp "target/${TARGET}/release/bundle/appimage/Winc-${VERSION}-${ARCH_LABEL}.AppImage" ../release-assets/
+          cp "target/${TARGET}/release/bundle/deb/Winc-${VERSION}-${ARCH_LABEL}.deb" ../release-assets/
 
-          tar -C stage -cf - "${APP_ID}-${VERSION}-${ARCH_LABEL}" \
-            | gzip -n -9 > "release-assets/${APP_ID}-${VERSION}-${ARCH_LABEL}-portable.tar.gz"
+      - name: Stage Linux winc-server for Windows WSL packaging
+        env:
+          TARGET: ${{ matrix.target }}
+          SERVER_NAME: ${{ matrix.server_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p remote-server
+          install -m 0755 "app-src/target/${TARGET}/release/winc-server" "remote-server/${SERVER_NAME}"
 
-      - name: Upload Linux artifact
+      - name: Upload Linux installer artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.arch_label }}
@@ -246,8 +263,16 @@ jobs:
           retention-days: 5
           if-no-files-found: error
 
+      - name: Upload Linux winc-server artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: remote-${{ matrix.server_name }}
+          path: remote-server/*
+          retention-days: 5
+          if-no-files-found: error
+
   build-windows:
-    needs: check-version
+    needs: [check-version, build-linux]
     if: needs.check-version.outputs.should_build == 'true'
     strategy:
       fail-fast: false
@@ -256,9 +281,11 @@ jobs:
           - runner: windows-2022
             target: x86_64-pc-windows-msvc
             arch_label: windows-x64
+            wsl_server: winc-server-Linux-x86_64
           - runner: windows-11-arm
             target: aarch64-pc-windows-msvc
             arch_label: windows-arm64
+            wsl_server: winc-server-Linux-aarch64
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout upstream source at pinned SHA
@@ -268,6 +295,12 @@ jobs:
           ref: ${{ needs.check-version.outputs.upstream_sha }}
           path: app-src
           persist-credentials: false
+
+      - name: Download matching Linux winc-server artifact for WSL
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: remote-${{ matrix.wsl_server }}
+          path: app-src/target/remote-server
 
       - name: Setup Rust toolchain from upstream rust-toolchain.toml
         shell: pwsh
@@ -286,7 +319,7 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Build winc and winc-pty
+      - name: Build winc, winc-pty, and icons
         shell: pwsh
         working-directory: app-src
         env:
@@ -295,26 +328,58 @@ jobs:
           $ErrorActionPreference = 'Stop'
           cargo build --release --locked --target $env:TARGET -p winc -p winc-pty
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo xtask icons "target/$env:TARGET/release/bundle/icons"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Package portable ZIP
+      - name: Fetch pinned ConPTY runtime
         shell: pwsh
+        working-directory: app-src
         env:
-          VERSION: ${{ needs.check-version.outputs.version }}
           TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./release/windows/conpty.ps1 -Destination "target/$env:TARGET/release" -Target $env:TARGET
+
+      - name: Install NSIS and WiX Toolset
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          choco install nsis --version=3.11 --allow-downgrade --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          choco install wixtoolset --version=3.14.1 --allow-downgrade --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Prepare build-config.json and package NSIS, MSI, and portable ZIP (unsigned)
+        shell: pwsh
+        working-directory: app-src
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.check-version.outputs.version }}
           ARCH_LABEL: ${{ matrix.arch_label }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $stageDir = "stage/$($env:APP_ID)-$($env:VERSION)-$($env:ARCH_LABEL)"
-          New-Item -ItemType Directory -Force -Path "$stageDir/data", 'release-assets' | Out-Null
+          # 生成 package.ps1 所需的 build-config.json，避免注入遥测或更新密钥
+          $ver = (Get-Content -Raw 'VERSION').Trim()
+          $parts = ($ver -split '-')[0].Split('.')
+          $msiVer = "$($parts[0]).$($parts[1]).$($parts[2])"
+          $cfg = @{ version = $ver; msiVersion = $msiVer } | ConvertTo-Json -Compress
+          Set-Content -Path (Join-Path $env:RUNNER_TEMP 'build-config.json') -Value $cfg -Encoding UTF8
 
-          Copy-Item "app-src/target/$($env:TARGET)/release/winc.exe" "$stageDir/winc.exe"
-          Copy-Item "app-src/target/$($env:TARGET)/release/winc-pty.exe" "$stageDir/winc-pty.exe"
-          Copy-Item 'app-src/LICENSE', 'app-src/NOTICE' "$stageDir/"
+          # 不设置 WINDOWS_CERTIFICATE_THUMBPRINT，跳过所有代码签名
+          Remove-Item Env:WINDOWS_CERTIFICATE_THUMBPRINT -ErrorAction SilentlyContinue
 
-          $zipPath = "release-assets/$($env:APP_ID)-$($env:VERSION)-$($env:ARCH_LABEL)-portable.zip"
-          Compress-Archive -Path "$stageDir/*" -DestinationPath $zipPath -CompressionLevel Optimal
+          pwsh release/windows/package.ps1 -Phase installers -Target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh release/windows/package.ps1 -Phase portable -Target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Upload Windows artifact
+          $bundle = "target/$($env:TARGET)/release/bundle"
+          New-Item -ItemType Directory -Force -Path '../release-assets' | Out-Null
+          Copy-Item "$bundle/nsis/Winc-$($env:VERSION)-$($env:ARCH_LABEL)-setup.exe" '../release-assets/'
+          Copy-Item "$bundle/msi/Winc-$($env:VERSION)-$($env:ARCH_LABEL).msi" '../release-assets/'
+          Copy-Item "$bundle/portable/Winc-$($env:VERSION)-$($env:ARCH_LABEL)-portable.zip" '../release-assets/'
+
+      - name: Upload Windows installer artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.arch_label }}
@@ -374,26 +439,23 @@ jobs:
           set -euo pipefail
           cargo build --release --locked --target "$TARGET" -p winc -p winc-pty
 
-      - name: Ad-hoc sign and package portable archive
+      - name: Package ad-hoc signed .app and .dmg
+        working-directory: app-src
         env:
-          VERSION: ${{ needs.check-version.outputs.version }}
           TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.check-version.outputs.version }}
           ARCH_LABEL: ${{ matrix.arch_label }}
+          SIGNING_MODE: 'adhoc'
         run: |
           set -euo pipefail
-          STAGE_DIR="stage/${APP_ID}-${VERSION}-${ARCH_LABEL}"
-          mkdir -p "$STAGE_DIR" release-assets
+          # 仅执行 app 与 dmg 阶段，跳过 sign-app / sign-dmg / appcast（无需 Apple 证书或 Sparkle 私钥）
+          bash release/macos/package.sh app "$TARGET"
+          bash release/macos/package.sh dmg "$TARGET"
 
-          install -m 0755 "app-src/target/${TARGET}/release/winc" "$STAGE_DIR/winc"
-          install -m 0755 "app-src/target/${TARGET}/release/winc-pty" "$STAGE_DIR/winc-pty"
-          codesign --force --sign - "$STAGE_DIR/winc"
-          codesign --force --sign - "$STAGE_DIR/winc-pty"
-          cp app-src/LICENSE app-src/NOTICE "$STAGE_DIR/"
+          mkdir -p ../release-assets
+          cp "target/${TARGET}/release/bundle/dmg/Winc-${VERSION}-${ARCH_LABEL}.dmg" ../release-assets/
 
-          tar -C stage -cf - "${APP_ID}-${VERSION}-${ARCH_LABEL}" \
-            | gzip -n -9 > "release-assets/${APP_ID}-${VERSION}-${ARCH_LABEL}-portable.tar.gz"
-
-      - name: Upload macOS artifact
+      - name: Upload macOS installer artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.arch_label }}
@@ -410,26 +472,34 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - name: Download all artifacts
+      - name: Download all release and source artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: '*'
           merge-multiple: true
           path: artifacts
 
-      - name: Verify exact artifact manifest and generate SHA256SUMS
+      - name: Remove intermediate remote-server binaries and verify manifest
         env:
           VERSION: ${{ needs.check-version.outputs.version }}
         run: |
           set -euo pipefail
+          rm -f artifacts/winc-server-Linux-*
+
           EXPECTED=(
             "${APP_ID}-${VERSION}-source.tar.gz"
-            "${APP_ID}-${VERSION}-linux-x64-portable.tar.gz"
-            "${APP_ID}-${VERSION}-linux-arm64-portable.tar.gz"
-            "${APP_ID}-${VERSION}-windows-x64-portable.zip"
-            "${APP_ID}-${VERSION}-windows-arm64-portable.zip"
-            "${APP_ID}-${VERSION}-macos-arm64-portable.tar.gz"
-            "${APP_ID}-${VERSION}-macos-x64-portable.tar.gz"
+            "Winc-${VERSION}-linux-x64.AppImage"
+            "Winc-${VERSION}-linux-x64.deb"
+            "Winc-${VERSION}-linux-arm64.AppImage"
+            "Winc-${VERSION}-linux-arm64.deb"
+            "Winc-${VERSION}-windows-x64-setup.exe"
+            "Winc-${VERSION}-windows-x64.msi"
+            "Winc-${VERSION}-windows-x64-portable.zip"
+            "Winc-${VERSION}-windows-arm64-setup.exe"
+            "Winc-${VERSION}-windows-arm64.msi"
+            "Winc-${VERSION}-windows-arm64-portable.zip"
+            "Winc-${VERSION}-macos-arm64.dmg"
+            "Winc-${VERSION}-macos-x64.dmg"
           )
 
           ACTUAL_COUNT="$(find artifacts -maxdepth 1 -type f | wc -l)"
@@ -474,6 +544,8 @@ jobs:
             Automated build of [DEEIX-AI/Winc ${{ needs.check-version.outputs.upstream_tag }}](https://github.com/DEEIX-AI/Winc/releases/tag/${{ needs.check-version.outputs.upstream_tag }}).
 
             - **Upstream commit**: `${{ needs.check-version.outputs.upstream_sha }}`
-            - **Targets**: Linux (`x64` / `arm64`), Windows (`x64` / `arm64`, unsigned portable ZIP), macOS (`arm64` / `x64`, ad-hoc signed, not notarized)
-            - **Contents**: `winc` + `winc-pty` (built with `--locked` from upstream `rust-toolchain.toml`, no external signing or update-feed keys)
-            - **Verification**: All assets (including source archive) are covered by `SHA256SUMS` and GitHub Actions Build Provenance Attestations.
+            - **Linux (`x64` / `arm64`)**: `.AppImage`, `.deb`
+            - **Windows (`x64` / `arm64`, unsigned)**: `-setup.exe` (NSIS), `.msi` (WiX), `-portable.zip` (bundled with matching `winc-server` for WSL)
+            - **macOS (`arm64` / `x64`, ad-hoc signed, not notarized)**: `.dmg`
+            - **Clean Build**: Built with `--locked` from upstream `rust-toolchain.toml`; no telemetry endpoint, no update-feed signing keys, no external Apple signing scripts
+            - **Verification**: All 13 assets (including source archive) are covered by `SHA256SUMS` and GitHub Actions Build Provenance Attestations.
