@@ -18,6 +18,7 @@ on:
       - MP Manager Auto Build
       - OneDriveGUI Auto Build
       - Build SysLaunch
+      - Build Winc
       - OPPO Health Export Auto Build
       - Orion Store Auto Build
       - OxideTerm Auto Build & Release

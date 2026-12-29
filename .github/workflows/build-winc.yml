@@ -1,0 +1,479 @@
+name: Build Winc
+
+on:
+  schedule:
+    # 每日错峰检查上游新版本（UTC 20:23 / 北京时间 04:23）
+    - cron: '23 20 * * *'
+  workflow_dispatch:
+    inputs:
+      force_tag:
+        description: '强制编译指定上游 Tag（留空则自动检查最新正式版，例如 v0.4.0）'
+        required: false
+        type: string
+      expected_sha:
+        description: '可选：强制校验上游 Tag 对应的 40 位 Commit SHA'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-winc-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  APP_ID: winc
+  UPSTREAM_REPO: DEEIX-AI/Winc
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-version:
+    runs-on: ubuntu-24.04
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      upstream_tag: ${{ steps.check.outputs.upstream_tag }}
+      version: ${{ steps.check.outputs.version }}
+      upstream_sha: ${{ steps.check.outputs.upstream_sha }}
+      release_tag: ${{ steps.check.outputs.release_tag }}
+    steps:
+      - name: Resolve upstream release and commit SHA
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE_TAG: ${{ inputs.force_tag }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          set -euo pipefail
+
+          if [ -n "$FORCE_TAG" ]; then
+            UPSTREAM_TAG="$FORCE_TAG"
+          else
+            UPSTREAM_TAG="$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq '.tag_name')"
+          fi
+
+          if [ -z "$UPSTREAM_TAG" ] || [ "$UPSTREAM_TAG" = "null" ]; then
+            echo "::error::Failed to resolve upstream release tag"
+            exit 1
+          fi
+
+          # 解析 Tag 对象（兼容 lightweight tag 与 annotated tag）为不可变 40 位 Commit SHA
+          ENCODED_UPSTREAM_TAG="$(jq -rn --arg value "$UPSTREAM_TAG" '$value | @uri')"
+          REF_JSON="$(gh api "repos/${UPSTREAM_REPO}/git/ref/tags/${ENCODED_UPSTREAM_TAG}")"
+          OBJ_TYPE="$(jq -r '.object.type' <<<"$REF_JSON")"
+          OBJ_SHA="$(jq -r '.object.sha' <<<"$REF_JSON")"
+
+          if [ "$OBJ_TYPE" = "tag" ]; then
+            UPSTREAM_SHA="$(gh api "repos/${UPSTREAM_REPO}/git/tags/${OBJ_SHA}" --jq '.object.sha')"
+          else
+            UPSTREAM_SHA="$OBJ_SHA"
+          fi
+
+          UPSTREAM_SHA="$(printf '%s' "$UPSTREAM_SHA" | tr 'A-F' 'a-f')"
+          if ! [[ "$UPSTREAM_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid resolved commit SHA: ${UPSTREAM_SHA}"
+            exit 1
+          fi
+
+          if [ -n "$EXPECTED_SHA" ]; then
+            EXPECTED_SHA_LC="$(printf '%s' "$EXPECTED_SHA" | tr 'A-F' 'a-f')"
+            if [ "$UPSTREAM_SHA" != "$EXPECTED_SHA_LC" ]; then
+              echo "::error::Commit SHA mismatch: expected ${EXPECTED_SHA_LC}, got ${UPSTREAM_SHA}"
+              exit 1
+            fi
+          fi
+
+          VERSION="${UPSTREAM_TAG#v}"
+          RELEASE_TAG="${APP_ID}-${UPSTREAM_TAG}"
+
+          SHOULD_BUILD="true"
+          if [ -z "$FORCE_TAG" ]; then
+            ENCODED_RELEASE_TAG="$(jq -rn --arg value "$RELEASE_TAG" '$value | @uri')"
+            STATUS="$(curl -sS --retry 2 --retry-delay 5 -o /dev/null -w '%{http_code}' \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H 'Accept: application/vnd.github+json' \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${ENCODED_RELEASE_TAG}")"
+            case "$STATUS" in
+              200)
+                echo "Release ${RELEASE_TAG} already exists; skipping build."
+                SHOULD_BUILD="false"
+                ;;
+              404)
+                SHOULD_BUILD="true"
+                ;;
+              *)
+                echo "::error::Failed to check release ${RELEASE_TAG} (HTTP ${STATUS})"
+                exit 1
+                ;;
+            esac
+          fi
+
+          {
+            echo "should_build=${SHOULD_BUILD}"
+            echo "upstream_tag=${UPSTREAM_TAG}"
+            echo "version=${VERSION}"
+            echo "upstream_sha=${UPSTREAM_SHA}"
+            echo "release_tag=${RELEASE_TAG}"
+          } >> "$GITHUB_OUTPUT"
+
+  source-archive:
+    needs: check-version
+    if: needs.check-version.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout upstream source at pinned SHA
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: DEEIX-AI/Winc
+          ref: ${{ needs.check-version.outputs.upstream_sha }}
+          path: app-src
+          persist-credentials: false
+
+      - name: Create clean source archive
+        env:
+          VERSION: ${{ needs.check-version.outputs.version }}
+          EXPECTED_SHA: ${{ needs.check-version.outputs.upstream_sha }}
+        run: |
+          set -euo pipefail
+          ACTUAL_SHA="$(git -C app-src rev-parse HEAD)"
+          if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+            echo "::error::Checked out SHA (${ACTUAL_SHA}) != expected (${EXPECTED_SHA})"
+            exit 1
+          fi
+
+          mkdir -p source-assets
+          SRC_NAME="${APP_ID}-${VERSION}-source"
+          git -C app-src archive --format=tar --prefix="${SRC_NAME}/" HEAD \
+            | gzip -n -9 > "source-assets/${SRC_NAME}.tar.gz"
+
+      - name: Upload source archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: source-winc
+          path: source-assets/*.tar.gz
+          retention-days: 5
+          if-no-files-found: error
+
+  build-linux:
+    needs: check-version
+    if: needs.check-version.outputs.should_build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            arch_label: linux-x64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            arch_label: linux-arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout upstream source at pinned SHA
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: DEEIX-AI/Winc
+          ref: ${{ needs.check-version.outputs.upstream_sha }}
+          path: app-src
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libx11-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libfontconfig1-dev
+
+      - name: Setup Rust toolchain from upstream rust-toolchain.toml
+        run: |
+          set -euo pipefail
+          CHANNEL="$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' app-src/rust-toolchain.toml | head -n1)"
+          if [ -z "$CHANNEL" ]; then
+            echo "::error::Failed to parse toolchain channel from rust-toolchain.toml"
+            exit 1
+          fi
+          for i in 1 2 3; do
+            if rustup toolchain install "$CHANNEL" --profile minimal --no-self-update; then
+              break
+            fi
+            [ "$i" -eq 3 ] && exit 1
+            sleep 5
+          done
+          rustup default "$CHANNEL"
+          rustc --version
+          cargo --version
+
+      - name: Build winc and winc-pty
+        working-directory: app-src
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "$TARGET" -p winc -p winc-pty
+
+      - name: Package portable archive
+        env:
+          VERSION: ${{ needs.check-version.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          ARCH_LABEL: ${{ matrix.arch_label }}
+        run: |
+          set -euo pipefail
+          STAGE_DIR="stage/${APP_ID}-${VERSION}-${ARCH_LABEL}"
+          mkdir -p "$STAGE_DIR" release-assets
+
+          install -m 0755 "app-src/target/${TARGET}/release/winc" "$STAGE_DIR/winc"
+          install -m 0755 "app-src/target/${TARGET}/release/winc-pty" "$STAGE_DIR/winc-pty"
+          cp app-src/LICENSE app-src/NOTICE "$STAGE_DIR/"
+
+          tar -C stage -cf - "${APP_ID}-${VERSION}-${ARCH_LABEL}" \
+            | gzip -n -9 > "release-assets/${APP_ID}-${VERSION}-${ARCH_LABEL}-portable.tar.gz"
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.arch_label }}
+          path: release-assets/*
+          retention-days: 5
+          if-no-files-found: error
+
+  build-windows:
+    needs: check-version
+    if: needs.check-version.outputs.should_build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            arch_label: windows-x64
+          - runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            arch_label: windows-arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout upstream source at pinned SHA
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: DEEIX-AI/Winc
+          ref: ${{ needs.check-version.outputs.upstream_sha }}
+          path: app-src
+          persist-credentials: false
+
+      - name: Setup Rust toolchain from upstream rust-toolchain.toml
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $match = Select-String -Path 'app-src/rust-toolchain.toml' -Pattern '^\s*channel\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $match) { throw 'Failed to parse toolchain channel from rust-toolchain.toml' }
+          $channel = $match.Matches[0].Groups[1].Value
+          for ($i = 1; $i -le 3; $i++) {
+            rustup toolchain install $channel --profile minimal --no-self-update
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($i -eq 3) { exit 1 }
+            Start-Sleep -Seconds 5
+          }
+          rustup default $channel
+          rustc --version
+          cargo --version
+
+      - name: Build winc and winc-pty
+        shell: pwsh
+        working-directory: app-src
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --release --locked --target $env:TARGET -p winc -p winc-pty
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package portable ZIP
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.check-version.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          ARCH_LABEL: ${{ matrix.arch_label }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stageDir = "stage/$($env:APP_ID)-$($env:VERSION)-$($env:ARCH_LABEL)"
+          New-Item -ItemType Directory -Force -Path "$stageDir/data", 'release-assets' | Out-Null
+
+          Copy-Item "app-src/target/$($env:TARGET)/release/winc.exe" "$stageDir/winc.exe"
+          Copy-Item "app-src/target/$($env:TARGET)/release/winc-pty.exe" "$stageDir/winc-pty.exe"
+          Copy-Item 'app-src/LICENSE', 'app-src/NOTICE' "$stageDir/"
+
+          $zipPath = "release-assets/$($env:APP_ID)-$($env:VERSION)-$($env:ARCH_LABEL)-portable.zip"
+          Compress-Archive -Path "$stageDir/*" -DestinationPath $zipPath -CompressionLevel Optimal
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.arch_label }}
+          path: release-assets/*
+          retention-days: 5
+          if-no-files-found: error
+
+  build-macos:
+    needs: check-version
+    if: needs.check-version.outputs.should_build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch_label: macos-arm64
+          - target: x86_64-apple-darwin
+            arch_label: macos-x64
+    runs-on: macos-15
+    steps:
+      - name: Checkout upstream source at pinned SHA
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: DEEIX-AI/Winc
+          ref: ${{ needs.check-version.outputs.upstream_sha }}
+          path: app-src
+          persist-credentials: false
+
+      - name: Setup Rust toolchain from upstream rust-toolchain.toml
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          CHANNEL="$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' app-src/rust-toolchain.toml | head -n1)"
+          if [ -z "$CHANNEL" ]; then
+            echo "::error::Failed to parse toolchain channel from rust-toolchain.toml"
+            exit 1
+          fi
+          for i in 1 2 3; do
+            if rustup toolchain install "$CHANNEL" --profile minimal --no-self-update; then
+              break
+            fi
+            [ "$i" -eq 3 ] && exit 1
+            sleep 5
+          done
+          rustup default "$CHANNEL"
+          rustup target add "$TARGET"
+          rustc --version
+          cargo --version
+
+      - name: Build winc and winc-pty
+        working-directory: app-src
+        env:
+          TARGET: ${{ matrix.target }}
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "$TARGET" -p winc -p winc-pty
+
+      - name: Ad-hoc sign and package portable archive
+        env:
+          VERSION: ${{ needs.check-version.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          ARCH_LABEL: ${{ matrix.arch_label }}
+        run: |
+          set -euo pipefail
+          STAGE_DIR="stage/${APP_ID}-${VERSION}-${ARCH_LABEL}"
+          mkdir -p "$STAGE_DIR" release-assets
+
+          install -m 0755 "app-src/target/${TARGET}/release/winc" "$STAGE_DIR/winc"
+          install -m 0755 "app-src/target/${TARGET}/release/winc-pty" "$STAGE_DIR/winc-pty"
+          codesign --force --sign - "$STAGE_DIR/winc"
+          codesign --force --sign - "$STAGE_DIR/winc-pty"
+          cp app-src/LICENSE app-src/NOTICE "$STAGE_DIR/"
+
+          tar -C stage -cf - "${APP_ID}-${VERSION}-${ARCH_LABEL}" \
+            | gzip -n -9 > "release-assets/${APP_ID}-${VERSION}-${ARCH_LABEL}-portable.tar.gz"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.arch_label }}
+          path: release-assets/*
+          retention-days: 5
+          if-no-files-found: error
+
+  create-release:
+    needs: [check-version, source-archive, build-linux, build-windows, build-macos]
+    if: needs.check-version.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: '*'
+          merge-multiple: true
+          path: artifacts
+
+      - name: Verify exact artifact manifest and generate SHA256SUMS
+        env:
+          VERSION: ${{ needs.check-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          EXPECTED=(
+            "${APP_ID}-${VERSION}-source.tar.gz"
+            "${APP_ID}-${VERSION}-linux-x64-portable.tar.gz"
+            "${APP_ID}-${VERSION}-linux-arm64-portable.tar.gz"
+            "${APP_ID}-${VERSION}-windows-x64-portable.zip"
+            "${APP_ID}-${VERSION}-windows-arm64-portable.zip"
+            "${APP_ID}-${VERSION}-macos-arm64-portable.tar.gz"
+            "${APP_ID}-${VERSION}-macos-x64-portable.tar.gz"
+          )
+
+          ACTUAL_COUNT="$(find artifacts -maxdepth 1 -type f | wc -l)"
+          if [ "$ACTUAL_COUNT" -ne "${#EXPECTED[@]}" ]; then
+            echo "::error::Expected ${#EXPECTED[@]} artifacts, found ${ACTUAL_COUNT}"
+            ls -la artifacts
+            exit 1
+          fi
+
+          for f in "${EXPECTED[@]}"; do
+            if [ ! -f "artifacts/${f}" ]; then
+              echo "::error::Missing expected artifact: ${f}"
+              exit 1
+            fi
+          done
+
+          (
+            cd artifacts
+            find . -maxdepth 1 -type f ! -name SHA256SUMS -print0 \
+              | sort -z \
+              | xargs -0 sha256sum \
+              | sed 's#  \./#  #' > SHA256SUMS
+          )
+          cat artifacts/SHA256SUMS
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: artifacts/**/*
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
+        with:
+          tag_name: ${{ needs.check-version.outputs.release_tag }}
+          target_commitish: ${{ github.ref_name }}
+          name: Winc ${{ needs.check-version.outputs.upstream_tag }}
+          draft: false
+          prerelease: false
+          fail_on_unmatched_files: true
+          files: artifacts/**/*
+          body: |
+            Automated build of [DEEIX-AI/Winc ${{ needs.check-version.outputs.upstream_tag }}](https://github.com/DEEIX-AI/Winc/releases/tag/${{ needs.check-version.outputs.upstream_tag }}).
+
+            - **Upstream commit**: `${{ needs.check-version.outputs.upstream_sha }}`
+            - **Targets**: Linux (`x64` / `arm64`), Windows (`x64` / `arm64`, unsigned portable ZIP), macOS (`arm64` / `x64`, ad-hoc signed, not notarized)
+            - **Contents**: `winc` + `winc-pty` (built with `--locked` from upstream `rust-toolchain.toml`, no external signing or update-feed keys)
+            - **Verification**: All assets (including source archive) are covered by `SHA256SUMS` and GitHub Actions Build Provenance Attestations.
